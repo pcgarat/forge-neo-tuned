@@ -9,8 +9,96 @@
 | `qwen35-vision-attention-fix-2.29.1.patch` | Versión anterior del anterior, para Neo `41359cd…`. |
 | `cmd-flags-numeric-types.patch` | Fix `/sdapi/v1/cmd-flags` (HTTP 500 `ResponseValidationError`): `FlagsModel` tipa cada flag como `type(default)` y los numéricos con `default=None` (`--port`, `--reserve-vram`, `--cuda-stream`) quedan como `str | None`; se relajan a `Any` esos campos. Ver `docs/attention-backends_09-10-2026.md`. |
 | `wan-i2v-no-resize.patch` | Quita el `resize_reference(frame)` que 2.33 introdujo en `Wan.image_to_video` (`caaa2cca`). Esa función acota el lado máximo a `opts.reference_max_side` (1024) para referencias de img2img/ImageStitch; aplicada al conditioning de un I2V **amplía** el frame (`mode="area"` == nearest al ampliar) y luego `adaptive_resize` lo baja al latente. Medido: +46 % de detalle fino en el vídeo resultante. Ver "Wan I2V: resize de condición" abajo. |
+| `upscaler-swin2sr-bf16.patch` | Añade `Swin2SR` a la lista de arquitecturas de `modules/upscaler_utils.py::_model()` que se ejecutan con `torch.set_default_dtype(x.dtype)`. Sin eso, con "Prefer to load Upscaler in half precision" activo el modelo se carga en BF16 y todo upscale con Swin2SR falla con `RuntimeError: expected scalar type Float but found BFloat16`. Ver "Upscalers Swin2SR en bf16" abajo. |
 
 ---
+
+# Upscalers Swin2SR en bf16
+
+## Síntoma
+
+Con `prefer_fp16_upscalers` activo (ajuste "Prefer to load Upscaler in half precision"), cualquier
+upscale con un Swin2SR revienta en el **primer tile**:
+
+```
+File "spandrel/architectures/Swin2SR/__arch/Swin2SR.py", line 239, in forward
+    x = (attn @ v).transpose(1, 2).reshape(B_, N, C)
+RuntimeError: expected scalar type Float but found BFloat16
+```
+
+El log lo muestra hasta 3 veces por trabajo (una por el postprocesado del txt2img, otra por el de
+img2img y otra por un "Upscale" manual) porque el fallo es del modelo, no del pipeline: `do_upscale`
+captura la excepción y devuelve la imagen sin escalar.
+
+## Causa
+
+`_model()` en `modules/upscaler_utils.py` ya envuelve con `torch.set_default_dtype(x.dtype)` las
+arquitecturas que crean tensores sin dtype explícito dentro de spandrel: `ATD`, `DAT` y `DRCT`.
+`Swin2SR` tiene el mismo problema pero estaba fuera de la lista:
+
+```python
+# Swin2SR.py:341 (spandrel)
+def calculate_mask(self, x_size):
+    img_mask = torch.zeros((1, H, W, 1))   # sin dtype → dtype por defecto (FP32)
+```
+
+Ese mask se recalcula en runtime siempre que `x_size != input_resolution` (o sea, siempre que se
+upscalea: el checkpoint declara 64 px y los tiles van a 256). Con el modelo en BF16:
+
+```
+attn(BF16) + mask(FP32)  → promoción a FP32
+attn(FP32) @ v(BF16)     → RuntimeError: expected scalar type Float but found BFloat16
+```
+
+La traza del `.to(x.device)` de la línea 402 (que **no** castea dtype, sólo mueve de dispositivo) es la
+pista de que el mask es el único tensor fuera de dtype.
+
+## Por qué sólo Swin2SR
+
+`spandrel` elige precisión con `prefer_half`: primero `supports_half` (fp16), luego `supports_bfloat16`.
+En la colección de upscalers habitual:
+
+| upscaler | arquitectura | dtype con `prefer_fp16` | estado |
+|---|---|---|---|
+| `4x_foolhardy_Remacri` | ESRGAN | fp16 | OK |
+| `4x-UltraSharpV2` | DAT | bf16 | OK (ya estaba en la lista) |
+| `4x-UltraSharpV2_Lite` | PLKSR | fp16 | OK |
+| `swin2srUpscalerX2And_customX2` | Swin2SR | bf16 | **fallaba** |
+
+Swin2SR declara `supports_half = False` (por el `-100.0` del `masked_fill` y el `logit_scale`, que en
+fp16 se saturan) y `supports_bfloat16 = True`, así que es el único que acaba en bf16 sin el workaround.
+
+## Alternativas descartadas
+
+- **Desactivar "Prefer to load Upscaler in half precision"** (`opts.prefer_fp16_upscalers = False`):
+  funciona (todo en FP32) y es el apaño sin rebuild, pero cuesta el doble de VRAM en *todos* los
+  upscalers y tira por tierra la ganancia de velocidad, para evitar un bug de un solo modelo.
+- **Parchear `SwinTransformerBlock.calculate_mask`** para castear el mask a `self.attn.qkv.weight.dtype`:
+  también funciona (probado), pero crea un segundo mecanismo para el mismo tipo de bug y sólo cubre ese
+  tensor. El `set_default_dtype` cubre cualquier tensor que Swin2SR cree sin dtype en cualquier ruta,
+  que es exactamente el caso que ya asumía upstream para las otras tres arquitecturas.
+- **Forzar FP32 sólo en Swin2SR** desde `load_spandrel_model`: toca la política de precisión en el
+  cargador (compartido con GFPGAN/CodeFormer vía `modelloader`) para un problema que es del forward.
+
+## Verificación
+
+Hecha con GPU real (RTX 4060, Neo 2.33, `prefer_fp16_upscalers = True`) sobre el contenedor en marcha:
+
+- Antes del parche: los 5 ficheros de `/data/Models/ESRGAN` cargados con `prefer_half=True`; sólo el
+  Swin2SR falla (`expected scalar type Float but found BFloat16`), el resto OK.
+- Después: `POST /sdapi/v1/extra-single-image` con `upscaler_1` = cada uno de los cuatro upscalers,
+  imagen de ruido 192×192 y `upscaling_resize = 2` → 384×384 en los cuatro, sin `Traceback` en el log.
+  Es el camino de producción completo (`upscaler.do_upscale` → `upscale_with_model` → tiling en GPU con
+  `composite_tiles_on_gpu`), no sólo el forward del modelo.
+- `make forge-check`: los 5 parches aplican limpio contra `5998fb3` y `py_compile` pasa sobre
+  `modules/upscaler_utils.py`.
+
+**Alternativa sin rebuild:** desactivar "Prefer to load Upscaler in half precision" y reiniciar (la
+opción es `needs_restart`). El parche es el que permite mantener el ajuste activo.
+
+---
+
+
 
 # Wan I2V: resize de condición
 

@@ -1,0 +1,17 @@
+diff --git a/modules/upscaler_utils.py b/modules/upscaler_utils.py
+index 3451868a..edcb85af 100644
+--- a/modules/upscaler_utils.py
++++ b/modules/upscaler_utils.py
+@@ -70,7 +70,11 @@ try_patch_spandrel()
+ 
+ 
+ def _model(model: Callable, x: torch.Tensor) -> torch.Tensor:
+-    if x.dtype == torch.float32 or model.architecture.name not in ("ATD", "DAT", "DRCT"):
++    # Swin2SR: `SwinTransformerBlock.calculate_mask` crea la máscara con `torch.zeros` sin
++    # dtype, así que sale en FP32 aunque el modelo esté en BF16 y `attn @ v` revienta con
++    # "expected scalar type Float but found BFloat16". Con el default dtype forzado la
++    # máscara nace en el dtype del modelo (ver patches/README.md).
++    if x.dtype == torch.float32 or model.architecture.name not in ("ATD", "DAT", "DRCT", "Swin2SR"):
+         return model(x)
+ 
+     # Spandrel does not correctly handle non-FP32 for certain models
