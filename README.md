@@ -16,6 +16,7 @@ Compose y RunPod son solo el empaquetado. Imagen: **`ghcr.io/pcgarat/forge-neo`*
 | **Shim A1111** | `generation_parameters_copypaste` → `infotext_utils` (extensiones pre-1.9 / dynamic-prompts) |
 | **Sin `--nunchaku` en build** | Ese flag fuerza torch incompatible con wheels `flash_attn` cu130/cp313; se prioriza flash |
 | **Sin `--onnxruntime-gpu` en build** | Ese flag se eliminó en Neo 2.33; ORT-GPU se instala explícitamente para ReActor |
+| **Upscalers Swin2SR en bf16** | `Swin2SR` añadido al workaround de `dtype` de `upscaler_utils`; con "Prefer to load Upscaler in half precision" activo fallaba con `expected scalar type Float but found BFloat16` |
 
 Detalle de regeneraciones y riesgos: [`patches/README.md`](patches/README.md).
 
