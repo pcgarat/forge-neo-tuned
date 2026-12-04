@@ -15,7 +15,7 @@ lo decide el usuario en su terminal.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # Nombres de imagen que la GUI puede borrar. Se valida contra esta lista en vez
@@ -33,6 +33,8 @@ class Command:
     detail: str = ""
     # Si es largo (build de 20-30 min) la UI necesita barra y botón de cancelar.
     long_running: bool = False
+    # Variables extra del proceso. Vacío hereda el entorno tal cual.
+    env: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.argv, list) or not self.argv:

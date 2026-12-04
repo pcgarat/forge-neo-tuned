@@ -29,6 +29,8 @@ temp/
 # Volúmenes locales (datos de Forge; no versionar)
 forge-data/
 workspace/
+# Primera instalación: DATA_PATH por defecto. Pesos, salidas y config.
+/models/
 
 # Runtime / basura dentro de la semilla de extensiones (no versionar si aparece)
 extensions/**/.git/

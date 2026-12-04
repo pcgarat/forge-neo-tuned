@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from ..core import actions, catalog, make_commands, requirements, state
+from ..core import actions, catalog, downloads, make_commands, requirements, state
 from .service import Service
 
 STATIC_DIR = Path(__file__).resolve().parent
@@ -138,11 +138,14 @@ class Handler(BaseHTTPRequestHandler):
             "/api/restart": self._restart,
             "/api/cancel": self._cancel,
             "/api/build": self._build,
-            "/api/prepare": self._prepare,
+            "/api/fetch": self._fetch,
+            "/api/update-image": self._update_image,
             "/api/env": self._write_env,
             "/api/create-env": self._create_env,
             "/api/remove": self._remove,
             "/api/open": self._open_folder,
+            "/api/download": self._download,
+            "/api/download-cancel": self._download_cancel,
             "/api/quit": self._quit,
         }.get(route)
         if handler is None:
@@ -216,6 +219,19 @@ class Handler(BaseHTTPRequestHandler):
                 "exists": snap.image_exists,
                 "size": snap.image_size,
                 "sage": snap.sage_image_exists,
+                "created": snap.image_created,
+                "rebuild": snap.image_rebuild,
+                "advice": snap.image_advice,
+            },
+            "remote": {
+                "known": snap.remote.known,
+                "upstream": snap.remote.upstream,
+                "behind": snap.remote.behind,
+                "ahead": snap.remote.ahead,
+                "dirty": snap.remote.dirty,
+                "image_changes": list(snap.remote.image_changes),
+                "can_update": snap.remote.can_update,
+                "advice": snap.remote.advice,
             },
             "env": {"exists": snap.env_exists, "values": public_env(svc.env.values())},
             "paths": {
@@ -225,17 +241,30 @@ class Handler(BaseHTTPRequestHandler):
                 "text_encoders": str(snap.paths.text_encoders_dir),
                 "loras": str(snap.paths.loras_dir),
                 "controlnet": str(snap.paths.controlnet_dir),
+                "vae": str(snap.paths.vae_dir),
             },
             "models": [
                 {
+                    "key": asset.key,
                     "title": asset.title,
                     "path": str(asset.path),
                     "what": asset.what,
                     "how": asset.how,
                     "count": asset.file_count(),
+                    "downloads": [
+                        {
+                            "id": item.id,
+                            "label": item.label,
+                            "filename": item.filename,
+                            "size": item.size,
+                            "present": present,
+                        }
+                        for item, present in asset.offered()
+                    ],
                 }
                 for asset in snap.assets
             ],
+            "downloads": svc.downloads.snapshot(),
             "requirements": [
                 {
                     "key": req.key,
@@ -349,6 +378,21 @@ class Handler(BaseHTTPRequestHandler):
     def _cancel(self, _payload: dict) -> None:
         self._json({"ok": self.service.cancel()})
 
+    def _fetch(self, _payload: dict) -> None:
+        task = self.service.run(make_commands.fetch(self.service.repo))
+        self._json({"ok": True, "task": _task_dict(task)})
+
+    def _update_image(self, _payload: dict) -> None:
+        status = state.remote_update(self.service.repo.root)
+        if not status.can_update:
+            raise RuntimeError(status.advice or "No se puede traer la versión nueva.")
+        repo = self.service.repo
+        task = self.service.run(
+            make_commands.pull_ff(repo),
+            follow_up=make_commands.build(repo),
+        )
+        self._json({"ok": True, "task": _task_dict(task)})
+
     def _build(self, payload: dict) -> None:
         variant = payload.get("variant", "latest")
         if variant not in {"latest", "cuda12", "slim", "sage"}:
@@ -358,10 +402,6 @@ class Handler(BaseHTTPRequestHandler):
             self.service.repo, no_cache=bool(payload.get("no_cache")), variant=variant
         )
         task = self.service.run(command)
-        self._json({"ok": True, "task": _task_dict(task)})
-
-    def _prepare(self, _payload: dict) -> None:
-        task = self.service.run(make_commands.workspace(self.service.repo))
         self._json({"ok": True, "task": _task_dict(task)})
 
     def _write_env(self, payload: dict) -> None:
@@ -446,6 +486,7 @@ class Handler(BaseHTTPRequestHandler):
             str(snap.paths.text_encoders_dir),
             str(snap.paths.loras_dir),
             str(snap.paths.controlnet_dir),
+            str(snap.paths.vae_dir),
             *(str(asset.path) for asset in snap.assets),
         }
         path = payload.get("path")
@@ -462,6 +503,28 @@ class Handler(BaseHTTPRequestHandler):
             self._error(500, "no se pudo abrir el gestor de archivos")
             return
         self._json({"ok": True})
+
+    def _download(self, payload: dict) -> None:
+        """Descarga un peso del catálogo en la carpeta que le toca.
+
+        El cliente solo elige el id. La carpeta sale del estado, no del cuerpo.
+        """
+        download_id = payload.get("id")
+        item = downloads.CATALOG.get(download_id) if isinstance(download_id, str) else None
+        if item is None:
+            raise ValueError("descarga desconocida")
+        snap = self.service.snapshot(force=True)
+        asset = next((a for a in snap.assets if item in a.downloads), None)
+        if asset is None:
+            raise ValueError("descarga desconocida")
+        self.service.downloads.start(item, asset.path)
+        self._json({"ok": True, "downloads": self.service.downloads.snapshot()})
+
+    def _download_cancel(self, payload: dict) -> None:
+        download_id = payload.get("id")
+        if not isinstance(download_id, str):
+            raise ValueError("falta el id")
+        self._json({"ok": self.service.downloads.cancel(download_id)})
 
     def _quit(self, _payload: dict) -> None:
         self._json({"ok": True})

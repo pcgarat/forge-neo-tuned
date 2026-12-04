@@ -13,7 +13,8 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .env_file import copy_example
+from .env_file import EnvFile, copy_example
+from .state import first_install_paths
 
 
 class UnsafePathError(Exception):
@@ -69,6 +70,10 @@ def create_env(repo_root: Path) -> ActionResult:
         return result
     try:
         copy_example(repo_root / ".env.example", target)
+        data, extensions = first_install_paths(repo_root)
+        EnvFile(target).set_many(
+            {"DATA_PATH": str(data), "EXTENSIONS_PATH": str(extensions)}
+        )
     except OSError as exc:
         result.errors.append(f"{target}: {exc}")
         return result
@@ -102,6 +107,13 @@ def remove_seeded_extensions(repo_root: Path, extensions_dir: Path, names: list[
         return result
     if _is_dangerous(root, Path(repo_root)):
         raise UnsafePathError(f"ruta de extensiones demasiado amplia: {root}")
+    # La primera instalación apunta aquí por defecto, y esta carpeta es también
+    # el código versionado que se siembra. Borrarla no desinstala: borra el repo.
+    seed = (Path(repo_root) / "extensions").resolve()
+    if root.resolve() == seed:
+        raise UnsafePathError(
+            f"{root} es la semilla de extensiones del repo; borrarla eliminaría código versionado"
+        )
 
     for name in names:
         # Solo nombres que el repo conoce y sin separadores: nada de "../../etc".

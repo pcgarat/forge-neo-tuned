@@ -33,6 +33,7 @@ def _fake_snapshot(data_path: Path) -> state.Snapshot:
         text_encoders_dir=data_path / "models" / "text_encoder",
         loras_dir=data_path / "models" / "Lora",
         controlnet_dir=data_path / "models" / "ControlNet" / "Krea2",
+        vae_dir=data_path / "models" / "VAE",
     )
     return state.Snapshot(
         docker=state.DockerState(installed=True, daemon_ok=True, compose_ok=True, version="29.9.1"),
@@ -71,7 +72,13 @@ class ServerTestCase(unittest.TestCase):
         cls.service.snapshot = lambda force=False: _fake_snapshot(cls.data)
         # Y no se lanza nada de verdad: se registra lo que se habría ejecutado.
         cls.launched = []
-        cls.service.run = lambda command, title=None: cls.launched.append(command) or _FakeTask(command)
+        def _record(command, title=None, follow_up=None):
+            cls.launched.append(command)
+            if follow_up is not None:
+                cls.launched.append(follow_up)
+            return _FakeTask(command)
+
+        cls.service.run = _record
 
         cls.server = srv.serve(cls.service, port=0, open_browser=False)
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
@@ -149,6 +156,14 @@ class TestEstado(ServerTestCase):
             with urllib.request.urlopen(request) as response:
                 self.assertEqual(response.status, 200)
                 self.assertGreater(len(response.read()), 1000)
+
+    def test_la_consola_tiene_borde_arrastrable_y_casilla_de_seguimiento(self):
+        request = urllib.request.Request(self.base + "/")
+        with urllib.request.urlopen(request) as response:
+            body = response.read().decode()
+        self.assertIn('id="console-sash"', body)
+        self.assertIn('role="separator"', body)
+        self.assertIn('id="console-follow"', body)
 
     def test_la_csp_permite_el_origen_propio(self):
         """El fallo clásico: default-src 'none' bloquea el script de la propia app."""
@@ -245,6 +260,18 @@ class TestAcciones(ServerTestCase):
         self.assertIn("sage", data["error"])
         self.assertEqual(type(self).launched, [])
 
+    def test_buscar_version_solo_hace_fetch(self):
+        code, data = self.post("/api/fetch", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(type(self).launched[0].argv, ["git", "fetch", "--prune"])
+        self.assertEqual(data["task"]["title"], "Buscar versión nueva")
+
+    def test_traer_sin_avance_rapido_no_lanza_nada(self):
+        code, data = self.post("/api/update-image", {})
+        self.assertEqual(code, 409)
+        self.assertTrue(data["error"])
+        self.assertEqual(type(self).launched, [])
+
     def test_no_borra_datos_con_el_contenedor_en_marcha(self):
         running = _fake_snapshot(self.data)
         running.container = state.ContainerState(exists=True, running=True, status="running")
@@ -296,6 +323,44 @@ class TestAcciones(ServerTestCase):
         self.assertTrue(data["ok"], data)
         self.assertFalse((dest / "semilla").exists())
         self.assertTrue((dest / "manual").exists())
+
+
+class TestDescargas(ServerTestCase):
+    def test_id_desconocido_se_rechaza(self):
+        code, data = self.post("/api/download", {"id": "../../etc/passwd"})
+        self.assertEqual(code, 400)
+        code, _ = self.post("/api/download", {"id": None})
+        self.assertEqual(code, 400)
+
+    def test_url_ajena_no_se_acepta(self):
+        code, _ = self.post("/api/download", {"id": "x", "url": "http://evil/", "path": "/tmp"})
+        self.assertEqual(code, 400)
+
+    def test_descarga_va_a_la_carpeta_del_estado(self):
+        started = []
+        original = self.service.downloads.start
+        self.service.downloads.start = lambda item, dest: started.append((item.id, dest))
+        try:
+            code, data = self.post("/api/download", {"id": "qwen-image-vae"})
+        finally:
+            self.service.downloads.start = original
+        self.assertEqual(code, 200, data)
+        self.assertEqual(started, [("qwen-image-vae", self.data / "models" / "VAE")])
+
+    def test_sin_testigo_no_descarga(self):
+        code, _ = self.post("/api/download", {"id": "qwen-image-vae"}, token=False)
+        self.assertEqual(code, 403)
+
+    def test_estado_lista_las_descargas_ofrecidas(self):
+        code, data = self.get("/api/state")
+        self.assertEqual(code, 200)
+        by_key = {m["key"]: m for m in data["models"]}
+        self.assertEqual([m["title"] for m in data["models"]][:4],
+                         ["Modelos", "Text encoder", "LoRA de Identity Edit", "VAE"])
+        self.assertEqual(len(by_key["lora"]["downloads"]), 6)
+        self.assertEqual(by_key["checkpoint"]["downloads"][0]["label"], "Krea2 int4 convrot")
+        self.assertEqual(by_key["controlnet"]["downloads"], [])
+        self.assertIn("downloads", data)
 
 
 class TestCatalogo(unittest.TestCase):

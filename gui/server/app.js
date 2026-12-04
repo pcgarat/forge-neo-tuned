@@ -71,6 +71,7 @@
       state.snap = data;
       renderInstrument(data);
       renderViewContent(data);
+      updateDownloadBars(data);
       updateTaskUi(data);
     } catch (err) {
       console.warn(err);
@@ -85,10 +86,16 @@
       running: snap.container.running,
       exists: snap.container.exists,
       image: snap.image.exists,
+      rebuild: snap.image.rebuild,
+      advice: snap.image.advice,
+      remote: snap.remote && snap.remote.advice,
+      canUpdate: snap.remote && snap.remote.can_update,
       sage: snap.image.sage,
       env: snap.env.exists,
       seeded: snap.seeded_extensions.length,
       runtime: snap.gpu.nvidia_runtime,
+      models: (snap.models || []).map((m) => [m.count, (m.downloads || []).map((d) => d.present)]),
+      downloads: Object.values(snap.downloads || {}).map((d) => [d.id, d.status]),
     });
   }
 
@@ -548,8 +555,8 @@
     const titles = [
       ["Requisitos del sistema", "Lo que hace falta para que Docker pueda usar la GPU."],
       ["Dónde se guardan los datos", "Rutas y permisos. Se escriben en el fichero .env."],
-      ["Dónde van los modelos", "El proyecto no descarga pesos. Aquí está dónde dejarlos."],
-      ["Construir la imagen", "El contenedor con Forge Neo y las extensiones."],
+      ["Modelos", "Descarga lo que falte o deja tus propios ficheros en cada carpeta."],
+      ["Construir la imagen", imageSubtitle(snap)],
       ["Arrancar", "Último paso: levantar el servicio."],
     ];
 
@@ -564,15 +571,25 @@
     // Solo Docker, Compose y la GPU paran el paso 0. El .env y la imagen se
     // crean en los pasos siguientes: si también bloquearan, un clon nuevo no
     // podría salir de aquí.
-    const blockedHere = step === 0 && externalBlockers(snap).length > 0;
+    const blockedHere = (step === 0 && externalBlockers(snap).length > 0)
+      || (step === 2 && downloadsActive(snap));
     const next = el("button", { class: "btn btn-accent", text: step === 4 ? "Terminar" : "Continuar",
       "data-blocked": blockedHere ? "1" : null,
       disabled: blockedHere ? true : null,
-      onclick: () => {
-        if (step === 1) savePaths();
-        if (step === 4) { state.installStep = 0; go("launch"); return; }
-        state.installStep = step + 1;
-        state.forceRender = true; renderViewContent(state.snap);
+      onclick: async () => {
+        if (state.installAdvancing) return;
+        state.installAdvancing = true;
+        try {
+          if (step === 1) {
+            const saved = await savePaths();
+            if (!saved) return;
+          }
+          if (step === 4) { state.installStep = 0; go("launch"); return; }
+          state.installStep = step + 1;
+          state.forceRender = true; renderViewContent(state.snap);
+        } finally {
+          state.installAdvancing = false;
+        }
       } });
 
     return el("div", { class: "stack-lg" },
@@ -613,9 +630,12 @@
 
   function installPaths(snap) {
     const values = snap.env.values;
+    const repo = (snap.repo || "").replace(/\/$/, "");
+    const dataDefault = repo ? `${repo}/models` : "/workspace/forge-data";
+    const extensionsDefault = repo ? `${repo}/extensions` : `${dataDefault}/extensions`;
     state.pathFields = {
-      DATA_PATH: inputText(values.DATA_PATH || "/workspace/forge-data"),
-      EXTENSIONS_PATH: inputText(values.EXTENSIONS_PATH || ((values.DATA_PATH || "/workspace/forge-data") + "/extensions")),
+      DATA_PATH: inputText(values.DATA_PATH || dataDefault),
+      EXTENSIONS_PATH: inputText(values.EXTENSIONS_PATH || extensionsDefault),
       PUID: inputText(values.PUID || "1000"),
       PGID: inputText(values.PGID || "1000"),
     };
@@ -625,12 +645,11 @@
     return [
       el("p", { class: "small", text: "Se guardan en el .env del repo. El resto de la app y el Makefile las usarán tal cual." }),
       el("div", { class: "card stack" }, field("DATA_PATH", "Carpeta de datos", "modelos, salidas y configuración"),
-        field("EXTENSIONS_PATH", "Carpeta de extensiones", "si no existe se crea dentro de los datos")),
+        field("EXTENSIONS_PATH", "Carpeta de extensiones", "por defecto, extensions junto al proyecto")),
       el("div", { class: "card stack" },
         el("h2", { class: "section", text: "Usuario del contenedor" }),
         el("p", { class: "small", text: "Si no coinciden con los tuyos, las imágenes de salida quedarán a nombre de root y no podrás borrarlas desde el escritorio." }),
         field("PUID", "UID", "tu identificador de usuario"), field("PGID", "GID", "tu identificador de grupo")),
-      el("div", { class: "row" }, actionButton("Guardar ahora", savePaths, "btn-ghost")),
     ];
   }
 
@@ -638,12 +657,66 @@
     if (!state.pathFields) return;
     const changes = {};
     Object.entries(state.pathFields).forEach(([key, input]) => { changes[key] = input.value.trim(); });
-    await post("/api/env", { changes });
+    return post("/api/env", { changes });
+  }
+
+  const downloadsActive = (snap) =>
+    Object.values((snap && snap.downloads) || {}).some((d) => d.status === "running");
+
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+
+  function formatBytes(bytes) {
+    if (!bytes) return "0 MB";
+    const gb = bytes / 1024 ** 3;
+    return gb >= 1 ? `${gb.toFixed(2)} GB` : `${Math.round(bytes / 1024 ** 2)} MB`;
+  }
+
+  function progressText(job) {
+    if (!job.total) return `${formatBytes(job.received)} descargados`;
+    const pct = Math.floor((job.received / job.total) * 100);
+    return `${pct}% · ${formatBytes(job.received)} de ${formatBytes(job.total)}`;
+  }
+
+  // El sondeo no repinta la vista por cada megabyte: mueve las barras en sitio.
+  function updateDownloadBars(snap) {
+    Object.values(snap.downloads || {}).forEach((job) => {
+      const bar = document.querySelector(`[data-dl-bar="${job.id}"]`);
+      if (!bar) return;
+      const pct = job.total ? Math.min(100, (job.received / job.total) * 100) : 0;
+      bar.style.width = `${pct}%`;
+      const label = document.querySelector(`[data-dl-text="${job.id}"]`);
+      if (label) label.textContent = progressText(job);
+    });
+  }
+
+  function downloadEntry(snap, item, optional) {
+    const job = (snap.downloads || {})[item.id];
+    if (job && job.status === "running") {
+      const pct = job.total ? Math.min(100, (job.received / job.total) * 100) : 0;
+      return el("div", { class: "download stack", style: "gap:4px" },
+        el("div", { class: "row" },
+          el("span", { class: "small", text: item.label }),
+          el("span", { class: "spacer" }),
+          el("button", { class: "btn btn-ghost btn-sm", text: "Cancelar",
+            onclick: () => post("/api/download-cancel", { id: item.id }) })),
+        el("div", { class: "progress" }, el("div", { class: "progress-bar", "data-dl-bar": item.id, style: `width:${pct}%` })),
+        el("p", { class: "small faint", "data-dl-text": item.id, text: progressText(job) }));
+    }
+    if (item.present) {
+      return el("div", { class: "row" }, dot("ok"), el("span", { class: "small", text: item.label }),
+        el("span", { class: "small faint", text: "· ya está" }));
+    }
+    const failed = job && job.status === "error";
+    return el("div", { class: "stack", style: "gap:4px" },
+      el("button", { class: `btn ${optional ? "btn-ghost" : "btn-accent"} btn-sm download-btn`,
+        text: `${failed ? "Reintentar" : "Descargar"} ${item.label}${item.size ? ` · ${item.size}` : ""}`,
+        onclick: () => post("/api/download", { id: item.id }) }),
+      failed ? el("p", { class: "small err", text: job.error }) : null);
   }
 
   function installModels(snap) {
     return [
-      el("p", { class: "small", text: "Los modelos no van dentro de la imagen: son demasiado grandes y cada uno tiene su licencia. Descárgalos con el navegador y déjalos en la carpeta indicada. La app solo comprueba que haya algo; no descarga nada." }),
+      el("p", { class: "small", text: "Los modelos no van dentro de la imagen: son demasiado grandes y cada uno tiene su licencia. Si a una carpeta le falta, puedes descargarlo desde aquí; se guarda directamente en ella. Cuenta los .safetensors y .gguf de la carpeta y sus subcarpetas." }),
       el("div", { class: "card" }, ...snap.models.map((model) =>
         el("div", { class: "model-row" },
           dot(model.count ? "ok" : "idle"),
@@ -651,35 +724,76 @@
             el("h3", { class: "sub", text: model.title }),
             el("p", { class: "small", text: model.what }),
             el("p", { class: "path", text: model.path }),
-            el("p", { class: "small faint", text: model.how })),
+            el("p", { class: "small faint", text: model.how }),
+            model.downloads.length
+              ? el("div", { class: "stack downloads", style: "gap:8px" }, ...model.downloads.map((item) => downloadEntry(snap, item, model.key === "lora")))
+              : null),
           el("div", { class: "row" },
-            el("span", { class: `pill ${model.count ? "pill-ok" : "pill-dim"}`, text: model.count ? `${model.count} ficheros` : "vacía" }),
+            el("span", { class: `pill ${model.count ? "pill-ok" : "pill-dim"}`,
+              text: model.count ? plural(model.count, "modelo", "modelos") : "ninguno" }),
             el("button", { class: "btn btn-ghost btn-sm", text: "Abrir", onclick: () => post("/api/open", { path: model.path }) }))))),
-      el("div", { class: "banner banner-info" }, el("h3", { text: "¿Los tienes en otro sitio?" }),
-        el("p", { class: "small", text: "Puedes apuntar la carpeta de datos a donde ya estén, o dejar un enlace simbólico dentro." })),
+      downloadsActive(snap)
+        ? el("div", { class: "banner banner-warn" }, el("h3", { text: "Descargando" }),
+          el("p", { class: "small", text: "Podrás continuar cuando terminen las descargas, o si las cancelas." }))
+        : el("div", { class: "banner banner-info" }, el("h3", { text: "¿Los tienes en otro sitio?" }),
+          el("p", { class: "small", text: "Puedes apuntar la carpeta de datos a donde ya estén, o dejar un enlace simbólico dentro." })),
     ];
   }
 
+  function imageSubtitle(snap) {
+    const local = (snap.image && snap.image.advice) || "Se construye forge-neo:latest desde este repositorio.";
+    const remote = snap.remote && snap.remote.advice;
+    return remote ? `${local} ${remote}` : local;
+  }
+
   function installImage(snap) {
-    const buildButtons = !snap.image.exists
-      ? [el("div", { class: "row wrap" }, actionButton("Construir ahora", () => post("/api/build", { variant: "latest" }), "btn-accent"))]
-      : [el("div", { class: "banner banner-info" }, el("h3", { text: `La imagen ya existe (${snap.image.size || "tamaño desconocido"})` }),
-          el("p", { class: "small", text: "Puedes continuar sin reconstruirla." }))];
+    const img = snap.image;
+    const build = (label, variant, noCache, kind) =>
+      actionButton(label, () => post("/api/build", { variant, no_cache: Boolean(noCache) }), kind);
+    let verdict;
+    if (!img.exists) {
+      verdict = build("Construir forge-neo:latest", "latest", false, "btn-accent");
+    } else if (img.rebuild) {
+      const when = img.created ? `Construida el ${img.created}` : "Conviene reconstruirla";
+      verdict = el("div", { class: "stack" },
+        el("div", { class: "banner banner-warn" }, el("h3", { text: when }),
+          el("p", { class: "small", text: `Ocupa ${img.size || "un tamaño desconocido"}. Con la caché, reconstruir suele tardar unos minutos.` })),
+        build("Reconstruir", "latest", false, "btn-accent"));
+    } else {
+      const when = img.created ? `Construida el ${img.created}` : "La imagen ya existe";
+      verdict = el("div", { class: "stack" },
+        el("div", { class: "banner banner-info" }, el("h3", { text: when }),
+          el("p", { class: "small", text: `Ocupa ${img.size || "un tamaño desconocido"}. Puedes continuar sin reconstruirla.` })),
+        build("Reconstruir igualmente", "latest", false, "btn-ghost"));
+    }
 
     return [
-      el("p", { class: "small", text: "La primera construcción descarga varios GB y tarda 20-30 minutos; las siguientes aprovechan la caché." }),
+      el("p", { class: "small", text: "El arranque usa forge-neo:latest. Los modelos y la carpeta de extensiones se montan aparte: cambiarlos no pide otra imagen." }),
       el("div", { class: "card stack" }, el("h2", { class: "section", text: "Imagen base" }),
-        el("p", { class: "small", text: "La estándar sirve para casi todo." }), ...buildButtons),
+        el("p", { class: "small", text: "Es la que construye docker compose build: Forge Neo, los parches y builtin-extensions." }),
+        verdict),
+      remoteCard(snap),
       el("div", { class: "card stack" }, el("h2", { class: "section", text: "Otras variantes" }),
         el("p", { class: "small", text: "CUDA 12 si tu driver no llega a CUDA 13. La slim ocupa menos y pierde ReActor." }),
         el("div", { class: "row wrap" },
           actionButton("Variante CUDA 12", () => post("/api/build", { variant: "cuda12" }), "btn-ghost"),
           actionButton("Variante slim", () => post("/api/build", { variant: "slim" }), "btn-ghost"),
           actionButton("Reconstruir sin caché", () => post("/api/build", { variant: "latest", no_cache: true }), "btn-ghost"))),
-      el("div", { class: "card stack" }, el("h2", { class: "section", text: "Preparar carpetas y extensiones" }),
-        el("p", { class: "small", text: "Crea el árbol de datos y copia a extensions/ las que trae el repo, solo si faltan." }),
-        actionButton("Preparar el árbol", () => post("/api/prepare"), "btn-ghost")),
     ];
+  }
+
+  function remoteCard(snap) {
+    const remote = snap.remote || {};
+    const buttons = [
+      actionButton("Buscar versión nueva", () => post("/api/fetch"), "btn-ghost"),
+    ];
+    if (remote.can_update) {
+      buttons.unshift(actionButton("Traer cambios y reconstruir", () => post("/api/update-image"), "btn-accent"));
+    }
+    return el("div", { class: "card stack" },
+      el("h2", { class: "section", text: "Versión en el remoto" }),
+      el("p", { class: "small", text: remote.advice || "Pulsa buscar para consultar el remoto. Tus ficheros no cambian hasta que traigas los cambios." }),
+      el("div", { class: "row wrap" }, ...buttons));
   }
 
   function installLaunch(snap) {
@@ -800,12 +914,194 @@
 
   // ---------------------------------------------------------------- consola
 
+  const CONSOLE_WIDTH_KEY = "neo.console.width";
+  const CONSOLE_HEIGHT_KEY = "neo.console.height";
+  const CONSOLE_FOLLOW_KEY = "neo.console.follow";
+  const CONSOLE_WIDTH_DEFAULT = 420;
+  const CONSOLE_HEIGHT_DEFAULT = 260;
+  const CONSOLE_MIN_WIDTH = 320;
+  const CONSOLE_MIN_HEIGHT = 160;
+  const CONSOLE_CONTENT_MIN = 320;
+
+  function consoleStacked() {
+    return window.matchMedia("(max-width: 1180px)").matches;
+  }
+
+  function readStored(key) {
+    try {
+      const n = Number(localStorage.getItem(key));
+      return Number.isFinite(n) && n > 0 ? n : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeStored(key, value) {
+    try { localStorage.setItem(key, String(value)); } catch { /* almacenamiento bloqueado */ }
+  }
+
+  function clampConsoleWidth(px) {
+    const max = Math.max(CONSOLE_MIN_WIDTH, $(".main").clientWidth - CONSOLE_CONTENT_MIN);
+    return Math.round(Math.min(max, Math.max(CONSOLE_MIN_WIDTH, px)));
+  }
+
+  function clampConsoleHeight(px) {
+    const max = Math.max(CONSOLE_MIN_HEIGHT, $(".main").clientHeight - 180);
+    return Math.round(Math.min(max, Math.max(CONSOLE_MIN_HEIGHT, px)));
+  }
+
+  function applyConsoleSize(px, stacked = consoleStacked()) {
+    const main = $(".main");
+    const sash = $("#console-sash");
+    if (stacked) main.style.setProperty("--console-height", `${px}px`);
+    else main.style.setProperty("--console-width", `${px}px`);
+    const max = stacked
+      ? Math.max(CONSOLE_MIN_HEIGHT, main.clientHeight - 180)
+      : Math.max(CONSOLE_MIN_WIDTH, main.clientWidth - CONSOLE_CONTENT_MIN);
+    sash.setAttribute("aria-orientation", stacked ? "horizontal" : "vertical");
+    sash.setAttribute("aria-valuemin", String(stacked ? CONSOLE_MIN_HEIGHT : CONSOLE_MIN_WIDTH));
+    sash.setAttribute("aria-valuemax", String(Math.round(max)));
+    sash.setAttribute("aria-valuenow", String(px));
+  }
+
+  function followOn() {
+    return $("#console-follow").checked;
+  }
+
+  // Si está marcada, la salida nueva baja al final sola. Lo que el usuario deja
+  // marcado se recuerda entre sesiones.
+  function storedFollow() {
+    try { return localStorage.getItem(CONSOLE_FOLLOW_KEY) !== "0"; } catch { return true; }
+  }
+
+  function scrollConsoleToEnd() {
+    const box = $("#console");
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function initConsoleChrome() {
+    const stacked = consoleStacked();
+    const saved = readStored(stacked ? CONSOLE_HEIGHT_KEY : CONSOLE_WIDTH_KEY);
+    const initial = stacked
+      ? clampConsoleHeight(saved || CONSOLE_HEIGHT_DEFAULT)
+      : clampConsoleWidth(saved || CONSOLE_WIDTH_DEFAULT);
+    applyConsoleSize(initial, stacked);
+
+    const sash = $("#console-sash");
+    const box = $("#console");
+    const follow = $("#console-follow");
+    follow.checked = storedFollow();
+    let drag = null;
+    // Subir a leer pausa el seguimiento sin tocar la preferencia guardada: la
+    // casilla se desmarca sola y se rearma al volver al final.
+    let autoPaused = false;
+
+    sash.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0 || $("#console-wrap").classList.contains("collapsed")) return;
+      const stackedNow = consoleStacked();
+      drag = {
+        pointerId: ev.pointerId,
+        stacked: stackedNow,
+        start: stackedNow ? ev.clientY : ev.clientX,
+        size: stackedNow
+          ? $("#console-wrap").getBoundingClientRect().height
+          : $("#console-wrap").getBoundingClientRect().width,
+      };
+      sash.classList.add("dragging");
+      document.body.classList.add("console-resizing", stackedNow ? "console-resizing-row" : "console-resizing-col");
+      try { sash.setPointerCapture(ev.pointerId); } catch { /* el puntero ya no está activo */ }
+      ev.preventDefault();
+    });
+
+    sash.addEventListener("pointermove", (ev) => {
+      if (!drag || ev.pointerId !== drag.pointerId) return;
+      const delta = (drag.stacked ? ev.clientY : ev.clientX) - drag.start;
+      const next = drag.stacked
+        ? clampConsoleHeight(drag.size - delta)
+        : clampConsoleWidth(drag.size - delta);
+      applyConsoleSize(next, drag.stacked);
+    });
+
+    const endDrag = (ev) => {
+      if (!drag || ev.pointerId !== drag.pointerId) return;
+      const stackedNow = drag.stacked;
+      drag = null;
+      sash.classList.remove("dragging");
+      document.body.classList.remove("console-resizing", "console-resizing-row", "console-resizing-col");
+      const prop = stackedNow ? "--console-height" : "--console-width";
+      const px = parseInt(getComputedStyle($(".main")).getPropertyValue(prop), 10);
+      if (px) writeStored(stackedNow ? CONSOLE_HEIGHT_KEY : CONSOLE_WIDTH_KEY, px);
+    };
+    sash.addEventListener("pointerup", endDrag);
+    sash.addEventListener("pointercancel", endDrag);
+
+    sash.addEventListener("dblclick", () => {
+      if ($("#console-wrap").classList.contains("collapsed")) return;
+      const stackedNow = consoleStacked();
+      const next = stackedNow
+        ? clampConsoleHeight(CONSOLE_HEIGHT_DEFAULT)
+        : clampConsoleWidth(CONSOLE_WIDTH_DEFAULT);
+      applyConsoleSize(next, stackedNow);
+      writeStored(stackedNow ? CONSOLE_HEIGHT_KEY : CONSOLE_WIDTH_KEY, next);
+    });
+
+    sash.addEventListener("keydown", (ev) => {
+      if ($("#console-wrap").classList.contains("collapsed")) return;
+      const stackedNow = consoleStacked();
+      const step = ev.shiftKey ? 48 : 16;
+      const prop = stackedNow ? "--console-height" : "--console-width";
+      const current = parseInt(getComputedStyle($(".main")).getPropertyValue(prop), 10)
+        || (stackedNow ? CONSOLE_HEIGHT_DEFAULT : CONSOLE_WIDTH_DEFAULT);
+      let next = null;
+      if (!stackedNow && (ev.key === "ArrowLeft" || ev.key === "ArrowRight")) {
+        next = clampConsoleWidth(current + (ev.key === "ArrowLeft" ? step : -step));
+      } else if (stackedNow && (ev.key === "ArrowUp" || ev.key === "ArrowDown")) {
+        next = clampConsoleHeight(current + (ev.key === "ArrowUp" ? step : -step));
+      }
+      if (next === null) return;
+      applyConsoleSize(next, stackedNow);
+      writeStored(stackedNow ? CONSOLE_HEIGHT_KEY : CONSOLE_WIDTH_KEY, next);
+      ev.preventDefault();
+    });
+
+    window.addEventListener("resize", () => {
+      if (drag) return;
+      const stackedNow = consoleStacked();
+      const prop = stackedNow ? "--console-height" : "--console-width";
+      const current = parseInt(getComputedStyle($(".main")).getPropertyValue(prop), 10);
+      const raw = current || readStored(stackedNow ? CONSOLE_HEIGHT_KEY : CONSOLE_WIDTH_KEY)
+        || (stackedNow ? CONSOLE_HEIGHT_DEFAULT : CONSOLE_WIDTH_DEFAULT);
+      applyConsoleSize(stackedNow ? clampConsoleHeight(raw) : clampConsoleWidth(raw), stackedNow);
+    });
+
+    follow.addEventListener("change", () => {
+      autoPaused = false;
+      writeStored(CONSOLE_FOLLOW_KEY, follow.checked ? "1" : "0");
+      if (follow.checked) scrollConsoleToEnd();
+    });
+
+    box.addEventListener("scroll", () => {
+      if (drag) return;
+      const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 8;
+      if (!atEnd) {
+        if (!follow.checked) return;
+        autoPaused = true;
+        follow.checked = false;
+        return;
+      }
+      if (!autoPaused) return;
+      autoPaused = false;
+      follow.checked = true;
+    });
+  }
+
   function watchTask(task) {
     state.task = task;
     state.lines = 0;
     state.cancelled = false;
     state.pumpGen = (state.pumpGen || 0) + 1;
     $("#console").replaceChildren();
+    $("#console-follow").checked = storedFollow();
     $("#console-title").textContent = task.title || "Consola";
     $("#console-state").textContent = "en marcha";
     $("#console-state").className = "pill pill-warn";
@@ -835,16 +1131,17 @@
   }
 
   function appendLines(lines) {
+    if (!lines.length) return;
     const box = $("#console");
-    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
     const frag = document.createDocumentFragment();
     lines.forEach((line) => {
       const span = el("span", { class: line.stream === "stderr" ? "l-err" : null });
       span.textContent = line.text + "\n";
       frag.append(span);
     });
+    const follow = followOn();
     box.append(frag);
-    if (nearBottom) box.scrollTop = box.scrollHeight;
+    if (follow) box.scrollTop = box.scrollHeight;
   }
 
   function finishTask(data) {
@@ -854,8 +1151,10 @@
     $("#console-state").className = `pill ${cancelled ? "pill-dim" : ok ? "pill-ok" : "pill-err"}`;
     $("#btn-cancel").hidden = true;
     const box = $("#console");
-    box.append(el("span", { class: cancelled ? "l-dim" : ok ? "l-ok" : "l-err", text: cancelled ? "\nCancelado.\n" : ok ? "\nListo.\n" : `\nTerminó con errores (${data.returncode}).\n` }));
-    box.scrollTop = box.scrollHeight;
+    const note = el("span", { class: cancelled ? "l-dim" : ok ? "l-ok" : "l-err", text: cancelled ? "\nCancelado.\n" : ok ? "\nListo.\n" : `\nTerminó con errores (${data.returncode}).\n` });
+    const follow = followOn();
+    box.append(note);
+    if (follow) box.scrollTop = box.scrollHeight;
     if (!cancelled) toast(ok ? "Terminado" : `Terminó con errores (${data.returncode})`, ok ? "ok" : "err");
     state.task = null;
     poll();
@@ -887,6 +1186,8 @@
     setConsoleCollapsed(!$("#console-wrap").classList.contains("collapsed"));
   });
 
+  initConsoleChrome();
+
   $("#btn-quit").addEventListener("click", async () => {
     if (!window.confirm("¿Cerrar la GUI? El contenedor seguirá como esté.")) return;
     await post("/api/quit");
@@ -898,4 +1199,5 @@
 
   poll();
   setInterval(() => { if (!state.task) poll(); }, 2500);
+  setInterval(() => { if (!state.task && downloadsActive(state.snap)) poll(); }, 1000);
 })();

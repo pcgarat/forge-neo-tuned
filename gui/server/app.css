@@ -53,7 +53,10 @@ button:focus-visible, [tabindex]:focus-visible {
 }
 .brand-name { letter-spacing: -.2px; font-size: 15px; }
 
-.main { display: grid; grid-template-columns: 1fr 420px; min-width: 0; overflow: hidden; }
+.main {
+  display: grid; grid-template-columns: minmax(0, 1fr) var(--console-width, 420px);
+  min-width: 0; overflow: hidden;
+}
 .content { overflow-y: auto; padding: 28px 32px 40px; min-width: 0; }
 
 /* ---------- instrumentación ---------- */
@@ -223,29 +226,63 @@ select { cursor: pointer; }
 
 .model-row { display: grid; grid-template-columns: 8px 1fr auto; gap: 12px; align-items: start; padding: 10px 0; }
 .model-row + .model-row { border-top: 1px solid var(--border); }
+.downloads { margin-top: 8px; }
+.download-btn { align-self: flex-start; }
+.progress { height: 6px; border-radius: 999px; background: var(--surface-hi); overflow: hidden; }
+.progress-bar { height: 100%; background: var(--accent); transition: width .4s ease; }
+.small.err { color: var(--err); }
 .path { font-family: var(--mono); font-size: 11.5px; color: var(--faint); word-break: break-all; }
 
 /* ---------- consola ---------- */
 
 .console-wrap {
-  display: flex; flex-direction: column; min-width: 0;
+  position: relative;
+  display: flex; flex-direction: column; min-width: 0; min-height: 0;
   border-left: 1px solid var(--border); background: var(--surface);
-  transition: max-width .18s ease;
 }
 /* Plegada: no es un panel vacío comiéndose media pantalla. Se abre sola al
    lanzar un comando y el usuario puede plegarla con el botón. */
-.console-wrap.collapsed .console { display: none; }
+.console-wrap.collapsed .console,
+.console-wrap.collapsed .console-foot,
+.console-wrap.collapsed .console-sash { display: none; }
 .console-wrap.collapsed { align-self: start; }
 .console-wrap.collapsed .pill { display: none; }
-.main:has(.console-wrap.collapsed) { grid-template-columns: 1fr 150px; }
+.main:has(.console-wrap.collapsed) { grid-template-columns: minmax(0, 1fr) 150px; }
 .console-head { display: flex; align-items: center; gap: 8px; padding: 12px 14px; border-bottom: 1px solid var(--border); }
 .console-wrap.collapsed .console-head { border-bottom: 0; }
 .console {
-  flex: 1; margin: 0; padding: 12px 14px; overflow: auto;
+  flex: 1; min-height: 0; margin: 0; padding: 12px 14px; overflow: auto;
+  overflow-anchor: none;
   background: #07090B; color: #C9D1D9;
   font-family: var(--mono); font-size: 12px; line-height: 1.55;
   white-space: pre-wrap; word-break: break-word;
 }
+.console-sash {
+  position: absolute; z-index: 2; touch-action: none;
+  left: -5px; top: 0; bottom: 0; width: 10px;
+  cursor: col-resize; background: transparent; border: 0; padding: 0;
+}
+.console-sash::before {
+  content: ""; position: absolute; top: 0; bottom: 0; left: 4px; width: 2px;
+  background: transparent;
+}
+.console-sash:hover::before,
+.console-sash.dragging::before,
+.console-sash:focus-visible::before { background: var(--accent); }
+.console-foot {
+  display: flex; align-items: center; gap: 8px;
+  margin: 0; padding: 7px 14px;
+  border-top: 1px solid var(--border);
+  font-size: 12px; color: var(--dim);
+  cursor: pointer; user-select: none;
+}
+.console-foot input {
+  accent-color: var(--accent);
+  width: 14px; height: 14px; margin: 0; cursor: pointer;
+}
+body.console-resizing { user-select: none; }
+body.console-resizing-col, body.console-resizing-col * { cursor: col-resize !important; }
+body.console-resizing-row, body.console-resizing-row * { cursor: row-resize !important; }
 .console .l-cmd { color: var(--accent); }
 .console .l-err { color: var(--err); }
 .console .l-ok { color: var(--ok); }
@@ -265,8 +302,23 @@ select { cursor: pointer; }
 @keyframes pop { from { opacity: 0; transform: translateY(6px); } }
 
 @media (max-width: 1180px) {
-  .main { grid-template-columns: 1fr; grid-template-rows: 1fr 260px; }
+  .main {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) var(--console-height, 260px);
+  }
+  .main:has(.console-wrap.collapsed) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
   .console-wrap { border-left: 0; border-top: 1px solid var(--border); }
+  .console-sash {
+    left: 0; right: 0; top: -5px; bottom: auto;
+    width: auto; height: 10px; cursor: row-resize;
+  }
+  .console-sash::before {
+    top: 4px; bottom: auto; left: 0; right: 0;
+    width: auto; height: 2px;
+  }
 }
 @media (max-width: 820px) {
   .shell { grid-template-columns: 1fr; grid-template-rows: auto 1fr; }

@@ -20,6 +20,33 @@ def compose(repo: Repo, *args: str) -> list[str]:
     return ["docker", "compose", "-f", compose_path(repo), *args]
 
 
+# Sin esto, un fetch o un pull sin credenciales se queda esperando una contraseña
+# que la GUI no puede preguntar. Falla enseguida y el usuario lo ve en el log.
+_GIT_ENV = {"GIT_TERMINAL_PROMPT": "0"}
+
+
+def fetch(repo: Repo) -> Command:
+    """Actualiza las referencias remotas. No toca el árbol de trabajo."""
+    return Command(
+        argv=["git", "fetch", "--prune"],
+        cwd=repo.root,
+        title="Buscar versión nueva",
+        detail="Consulta el remoto y actualiza sus referencias. Tus ficheros no cambian.",
+        env=dict(_GIT_ENV),
+    )
+
+
+def pull_ff(repo: Repo) -> Command:
+    """Trae commits solo si el avance es rápido. No mezcla ni reescribe."""
+    return Command(
+        argv=["git", "pull", "--ff-only", "--no-rebase"],
+        cwd=repo.root,
+        title="Traer cambios y reconstruir",
+        detail="Avance rápido de la rama actual y, si sale bien, reconstrucción de forge-neo:latest.",
+        env=dict(_GIT_ENV),
+    )
+
+
 # --- Imagen -----------------------------------------------------------------
 
 
@@ -115,18 +142,6 @@ def restart(repo: Repo) -> Command:
         detail=(
             "Recrea el contenedor con la imagen y los argumentos del que está en marcha. "
             "No relee el .env: para aplicar cambios, para y arranca."
-        ),
-    )
-
-
-def workspace(repo: Repo) -> Command:
-    return Command(
-        argv=["make", "--no-print-directory", "workspace"],
-        cwd=repo.root,
-        title="Preparar el árbol de datos",
-        detail=(
-            "Crea las carpetas de datos y copia a extensions/ las que trae el repo, "
-            "solo si faltan. No sobrescribe nada."
         ),
     )
 

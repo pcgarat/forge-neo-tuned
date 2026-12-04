@@ -41,6 +41,7 @@
     <div class="content" id="content" role="main"></div>
 
     <aside class="console-wrap collapsed" id="console-wrap" aria-label="Consola">
+      <div class="console-sash" id="console-sash" role="separator" aria-orientation="vertical" aria-label="Redimensionar la consola" title="Arrastrar para redimensionar" tabindex="0"></div>
       <div class="console-head">
         <span class="eyebrow" id="console-title">Consola</span>
         <span class="spacer"></span>
@@ -49,6 +50,10 @@
         <button class="btn btn-ghost btn-sm" id="btn-toggle" title="Mostrar u ocultar la consola">Ocultar</button>
       </div>
       <pre class="console" id="console" tabindex="0"></pre>
+      <label class="console-foot">
+        <input type="checkbox" id="console-follow" checked>
+        Seguir el final
+      </label>
     </aside>
   </main>
 </div>

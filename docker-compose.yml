@@ -1,6 +1,7 @@
 # sd-webui-forge-neo: WebUI + API en puerto 7860
-# Árbol único: DATA_PATH → /data (models, output, config, extensions/).
-# Por defecto /workspace/forge-data (mismo layout que RunPod).
+# Árbol único: DATA_PATH → /data (models, output, config).
+# Sin .env (RunPod): /workspace/forge-data. La primera instalación local
+# escribe <repo>/models y <repo>/extensions.
 # Requiere: Docker con NVIDIA Container Toolkit.
 # Si deploy.reservations no funciona, descomenta en el servicio: runtime: nvidia
 

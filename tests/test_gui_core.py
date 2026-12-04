@@ -6,6 +6,8 @@ incluida una sin Docker instalado ni display.
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from gui.core import actions, catalog
+from gui.core import actions, catalog, state
 from gui.core.commands import Command, Repo
 from gui.core.env_file import EnvFile, copy_example
 from gui.core.make_commands import build, image_tags, remove_image, start
@@ -227,6 +229,28 @@ class TestActions(unittest.TestCase):
         result = actions.create_env(self.root)
         self.assertTrue(result.ok, result.errors)
         self.assertTrue((self.root / ".env").is_file())
+        values = EnvFile(self.root / ".env").values()
+        self.assertEqual(values["DATA_PATH"], str(self.root.resolve() / "models"))
+        self.assertEqual(values["EXTENSIONS_PATH"], str(self.root.resolve() / "extensions"))
+
+    def test_project_paths_primera_instalacion_junto_al_repo(self):
+        env = EnvFile(self.root / "no-existe.env")
+        paths = state.project_paths(env, self.root)
+        self.assertEqual(paths.data_path, self.root.resolve() / "models")
+        self.assertEqual(paths.extensions_path, self.root.resolve() / "extensions")
+
+    def test_project_paths_ancla_rutas_relativas_al_repo(self):
+        env_path = self.root / ".env"
+        env_path.write_text("DATA_PATH=./models\nEXTENSIONS_PATH=./extensions\n", encoding="utf-8")
+        paths = state.project_paths(EnvFile(env_path), self.root)
+        self.assertEqual(paths.data_path, self.root.resolve() / "models")
+        self.assertEqual(paths.extensions_path, self.root.resolve() / "extensions")
+        self.assertEqual(paths.checkpoints_dir, self.root.resolve() / "models" / "models" / "Stable-diffusion")
+
+    def test_no_borra_la_semilla_si_es_el_volumen_de_extensiones(self):
+        with self.assertRaises(actions.UnsafePathError):
+            actions.remove_seeded_extensions(self.root, self.root / "extensions", ["uno"])
+        self.assertTrue((self.root / "extensions" / "uno").is_dir())
 
     def test_borra_solo_las_sembradas(self):
         dest = self.root / "data" / "extensions"
@@ -300,6 +324,7 @@ class TestRequirements(unittest.TestCase):
                 text_encoders_dir=Path("/tmp/datos/models/text_encoder"),
                 loras_dir=Path("/tmp/datos/models/Lora"),
                 controlnet_dir=Path("/tmp/datos/models/ControlNet/Krea2"),
+                vae_dir=Path("/tmp/datos/models/VAE"),
             ),
             env_exists=True,
             image_exists=True,
@@ -435,6 +460,58 @@ class TestEstado(unittest.TestCase):
         self.assertTrue(exists)
         self.assertIn("GB", size)
 
+    def test_sin_imagen_el_subtitulo_pide_construir_forge_neo_latest(self):
+        from gui.core import state
+
+        rebuild, advice, when = state.describe_image(False, None, None)
+        self.assertTrue(rebuild)
+        self.assertIn("forge-neo:latest", advice)
+        self.assertIn("Todavía no existe", advice)
+        self.assertEqual(when, "")
+
+    def test_un_fichero_de_la_imagen_mas_nuevo_pide_reconstruir(self):
+        from datetime import datetime, timezone
+
+        from gui.core import state
+
+        created = datetime(2020, 1, 15, 10, 0, tzinfo=timezone.utc)
+        rebuild, advice, when = state.describe_image(True, created, created.timestamp() + 100)
+        self.assertTrue(rebuild)
+        self.assertIn("Conviene reconstruirla", advice)
+        self.assertIn("2020", when)
+
+    def test_la_imagen_posterior_a_sus_ficheros_no_pide_reconstruir(self):
+        from datetime import datetime, timezone
+
+        from gui.core import state
+
+        created = datetime(2030, 6, 1, 12, 0, tzinfo=timezone.utc)
+        rebuild, advice, _when = state.describe_image(True, created, created.timestamp() - 3600)
+        self.assertFalse(rebuild)
+        self.assertIn("no hace falta reconstruirla", advice)
+
+    def test_la_fecha_de_docker_trae_nanosegundos(self):
+        from gui.core import state
+
+        parsed = state._parse_docker_time("2026-12-04T20:15:30.123456789Z")
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed.year, 2026)
+        self.assertEqual(parsed.second, 30)
+        self.assertEqual(parsed.microsecond, 123456)
+
+    def test_el_mtime_ignora_lo_que_no_entra_en_la_imagen(self):
+        import os
+
+        from gui.core import state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            (root / "README.md").write_text("docs\n", encoding="utf-8")
+            os.utime(root / "Dockerfile", (1_700_000_000, 1_700_000_000))
+            os.utime(root / "README.md", (1_800_000_000, 1_800_000_000))
+            self.assertEqual(state.newest_image_input(root), 1_700_000_000)
+
 
 class TestServicio(unittest.TestCase):
     def test_el_cursor_de_logs_sobrevive_al_recorte(self):
@@ -484,6 +561,150 @@ class TestServicio(unittest.TestCase):
         holder.on_done(Result(returncode=0, duration_s=0.1))
         self.assertFalse(service.busy)
         self.assertFalse(service.cancel())
+
+    def test_si_el_primero_falla_no_arranca_el_siguiente(self):
+        from gui.core.commands import Command
+        from gui.server.service import Service
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        marker = root / "siguiente"
+        service = Service(root)
+        service.run(
+            Command(argv=["false"], cwd=root, title="uno"),
+            follow_up=Command(argv=["touch", str(marker)], cwd=root, title="dos"),
+        )
+        self.assertTrue(service._runner.wait(3))
+        self.assertFalse(marker.exists())
+        self.assertFalse(service.busy)
+        self.assertNotEqual(service.task.returncode, 0)
+
+    def test_si_el_primero_va_bien_sigue_el_segundo(self):
+        import time
+
+        from gui.core.commands import Command
+        from gui.server.service import Service
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        marker = root / "siguiente"
+        service = Service(root)
+        service.run(
+            Command(argv=["true"], cwd=root, title="uno"),
+            follow_up=Command(argv=["touch", str(marker)], cwd=root, title="dos"),
+        )
+        for _ in range(50):
+            if marker.exists() and not service.busy:
+                break
+            time.sleep(0.05)
+        self.assertTrue(marker.exists())
+        self.assertFalse(service.busy)
+        self.assertEqual(service.task.returncode, 0)
+        self.assertTrue(any("Empieza la construcción" in line["text"] for line in service.task.lines))
+
+
+class TestRemoto(unittest.TestCase):
+    def _git_env(self) -> dict[str, str]:
+        env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        env.update(
+            GIT_AUTHOR_NAME="test",
+            GIT_AUTHOR_EMAIL="test@example.com",
+            GIT_COMMITTER_NAME="test",
+            GIT_COMMITTER_EMAIL="test@example.com",
+        )
+        return env
+
+    def _git(self, repo: Path, *args: str) -> None:
+        subprocess.run(
+            ["git", "-C", str(repo), *args],
+            check=True,
+            env=self._git_env(),
+            capture_output=True,
+            text=True,
+        )
+
+    def test_un_readme_no_pide_reconstruir_y_el_dockerfile_si(self):
+        import os
+        import subprocess
+
+        from gui.core import state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = Path(tmp) / "origin"
+            clone = Path(tmp) / "clone"
+            origin.mkdir()
+            self._git(origin, "init", "-b", "main")
+            (origin / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            (origin / "README.md").write_text("a\n", encoding="utf-8")
+            self._git(origin, "add", "Dockerfile", "README.md")
+            self._git(origin, "commit", "-m", "base")
+            subprocess.run(
+                ["git", "clone", str(origin), str(clone)],
+                check=True,
+                env=self._git_env(),
+                capture_output=True,
+                text=True,
+            )
+
+            (origin / "README.md").write_text("b\n", encoding="utf-8")
+            self._git(origin, "add", "README.md")
+            self._git(origin, "commit", "-m", "docs")
+            self._git(clone, "fetch")
+            docs = state.remote_update(clone)
+            self.assertFalse(docs.can_update)
+            self.assertFalse(docs.image_changes)
+            self.assertIn("no cambian la imagen", docs.advice)
+
+            (origin / "Dockerfile").write_text("FROM scratch\n# x\n", encoding="utf-8")
+            self._git(origin, "add", "Dockerfile")
+            self._git(origin, "commit", "-m", "imagen")
+            self._git(clone, "fetch")
+            image = state.remote_update(clone)
+            self.assertTrue(image.can_update)
+            self.assertTrue(any(path.startswith("Dockerfile") for path in image.image_changes))
+            self.assertIn("entran en la imagen", image.advice)
+
+            (clone / "notas.txt").write_text("sin seguimiento\n", encoding="utf-8")
+            self.assertTrue(state.remote_update(clone).can_update)
+
+            (clone / "Dockerfile").write_text("local\n", encoding="utf-8")
+            dirty = state.remote_update(clone)
+            self.assertTrue(dirty.dirty)
+            self.assertFalse(dirty.can_update)
+            self.assertIn("modificaciones locales", dirty.advice)
+
+    def test_una_rama_divergida_no_se_trae(self):
+        import subprocess
+
+        from gui.core import state
+
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = Path(tmp) / "origin"
+            clone = Path(tmp) / "clone"
+            origin.mkdir()
+            self._git(origin, "init", "-b", "main")
+            (origin / "Dockerfile").write_text("FROM scratch\n", encoding="utf-8")
+            self._git(origin, "add", "Dockerfile")
+            self._git(origin, "commit", "-m", "base")
+            subprocess.run(
+                ["git", "clone", str(origin), str(clone)],
+                check=True,
+                env=self._git_env(),
+                capture_output=True,
+                text=True,
+            )
+            (origin / "Dockerfile").write_text("FROM scratch\n# remoto\n", encoding="utf-8")
+            self._git(origin, "add", "Dockerfile")
+            self._git(origin, "commit", "-m", "remoto")
+            (clone / "README.md").write_text("local\n", encoding="utf-8")
+            self._git(clone, "add", "README.md")
+            self._git(clone, "commit", "-m", "local")
+            self._git(clone, "fetch")
+            status = state.remote_update(clone)
+            self.assertFalse(status.can_update)
+            self.assertIn("divergido", status.advice)
 
 
 if __name__ == "__main__":

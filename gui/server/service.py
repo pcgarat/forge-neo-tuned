@@ -18,6 +18,7 @@ from pathlib import Path
 
 from ..core import state
 from ..core.commands import Command, Repo
+from ..core.downloads import Downloader
 from ..core.env_file import EnvFile
 from ..core.runner import Runner
 
@@ -35,6 +36,8 @@ class Task:
     finished_at: float | None = None
     returncode: int | None = None
     cancelled: bool = False
+    # Si el comando sale bien, se lanza este otro sobre la misma tarea.
+    follow_up: Command | None = None
 
     @property
     def running(self) -> bool:
@@ -73,6 +76,7 @@ class Service:
         self.env = EnvFile(self.repo.env_file)
         self.token = secrets.token_urlsafe(24)
         self._runner = Runner()
+        self.downloads = Downloader()
         self._lock = threading.Lock()
         self._task: Task | None = None
         self._last_snapshot: state.Snapshot | None = None
@@ -103,8 +107,17 @@ class Service:
 
     # --- ejecución ---------------------------------------------------------
 
-    def run(self, command: Command, title: str | None = None) -> Task:
-        """Lanza un comando. Solo uno a la vez: el build compite por CPU y disco."""
+    def run(
+        self,
+        command: Command,
+        title: str | None = None,
+        follow_up: Command | None = None,
+    ) -> Task:
+        """Lanza un comando. Solo uno a la vez: el build compite por CPU y disco.
+
+        `follow_up` se ejecuta sobre la misma tarea si el primero termina bien.
+        Así un pull y el build comparten log y el cliente no pierde el cursor.
+        """
         with self._lock:
             if self.busy:
                 raise RuntimeError("ya hay un comando en marcha")
@@ -113,15 +126,20 @@ class Service:
                 command=command,
                 title=title or command.title,
                 started_at=time.time(),
+                follow_up=follow_up,
             )
             self._task = task
-            self._runner.start(
-                command.argv,
-                command.cwd,
-                on_line=lambda line: self._on_line(task, line),
-                on_done=lambda result: self._on_done(task, result),
-            )
+            self._start_runner(task, command)
             return task
+
+    def _start_runner(self, task: Task, command: Command) -> None:
+        self._runner.start(
+            command.argv,
+            command.cwd,
+            on_line=lambda line: self._on_line(task, line),
+            on_done=lambda result: self._on_done(task, result),
+            env=command.env or None,
+        )
 
     def exclusive(self, fn):
         """Ejecuta `fn` solo si no hay un comando en marcha, bajo el mismo candado.
@@ -139,9 +157,26 @@ class Service:
         task.trim(MAX_LINES)
 
     def _on_done(self, task: Task, result) -> None:
-        task.finished_at = time.time()
-        task.returncode = result.returncode
-        task.cancelled = result.cancelled
+        follow: Command | None = None
+        with self._lock:
+            if self._task is not task:
+                return
+            task.returncode = result.returncode
+            task.cancelled = result.cancelled
+            follow = task.follow_up
+            task.follow_up = None
+            if result.returncode != 0 or result.cancelled or follow is None:
+                task.finished_at = time.time()
+                follow = None
+        if follow is None:
+            return
+        task.append("stdout", "Cambios traídos. Empieza la construcción de forge-neo:latest.")
+        try:
+            self._start_runner(task, follow)
+        except RuntimeError as exc:
+            task.append("stderr", str(exc))
+            task.finished_at = time.time()
+            task.returncode = 1
 
     def cancel(self) -> bool:
         with self._lock:
