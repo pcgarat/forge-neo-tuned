@@ -706,3 +706,18 @@ install-docker:
 	  echo "  o en WSL2: configura systemd o ejecuta dockerd en segundo plano."; \
 	fi
 	@echo "---"; sudo docker --version; sudo docker compose version
+# Sin esto el target deja el estado a medias: `compose` (sin sudo) falla con
+# "permission denied" sobre /var/run/docker.sock hasta que el usuario entre en el grupo.
+# SUDO_USER cubre `sudo make install-docker`; si no, se usa el usuario actual.
+	@target_user="$${SUDO_USER:-$$(id -un)}"; \
+	if id -nG "$$target_user" 2>/dev/null | tr ' ' '\n' | grep -qx docker; then \
+	  echo "El usuario $$target_user ya pertenece al grupo 'docker'."; \
+	else \
+	  echo "Añadiendo $$target_user al grupo 'docker'…"; \
+	  sudo usermod -aG docker "$$target_user" || { \
+	    echo "AVISO: no se pudo añadir $$target_user al grupo 'docker'; usa sudo manualmente." >&2; \
+	    exit 1; \
+	  }; \
+	  echo "  Hecho. Cierra la sesión y vuelve a entrar (o ejecuta: newgrp docker) para que aplique:"; \
+	  echo "  los grupos se fijan al abrir la sesión y este shell aún no lo tiene."; \
+	fi
