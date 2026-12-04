@@ -61,6 +61,7 @@ Con `--skip-install`, cada extensión no puede instalar lo suyo; se hornea a pro
 - Presets por modelo: `make klein` / `krea2` / `wan` (VRAM auto + atención recomendada) y `make run ATTN= VRAM=`
 - `make up-interactive` deriva ejes (modelo/tamaño/imagen-vídeo/API/offload) en un asistente; `make preflight-gpu` valida driver y `nvidia-persistenced` antes de arrancar
 - Estado en `/data`: base SQLite de Agent Scheduler y `ui-config.json` (State Manager) sobreviven al contenedor
+- `config.json` lo prepara `ensure_config_then_launch.py` antes de `launch.py`: fija el `VERSION_UID` de la imagen conservando la configuración (copia en `tmp/`) y aparta JSON ilegibles, así que no hay aviso interactivo ni `EOFError` en un volumen nuevo o reciclado
 - Perfil 8 GB con `--cuda-stream` + `--pin-shared-memory` (memlock holgado en compose) para solapar el trasiego RAM↔VRAM
 - `PUID`/`PGID` + `setpriv` (output no queda root)
 - Layout único `forge-data/` local ↔ RunPod

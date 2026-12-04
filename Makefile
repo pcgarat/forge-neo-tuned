@@ -68,7 +68,7 @@ TE_FLAGS = $(strip $(if $(filter gpu,$(TE)),--text-enc-device cuda,$(if $(filter
 
 .PHONY: help build build-no-cache build-cuda12 build-slim build-sage push push-cuda12 push-slim push-sage \
         forge-info forge-check \
-        run up up-interactive down restart logs shell ps clean klein krea2 wan chatbot chatbot-warmup test-warmup test-rembg test-choose-profile \
+        run up up-interactive down restart logs shell ps clean klein krea2 wan chatbot chatbot-warmup test-warmup test-rembg test-choose-profile test-ensure-config \
         workspace seed-extensions preflight-gpu preflight-gpu-check \
         test-gui test-gui-core gui bench-attn bench-attn-sweep bench-attn-flash bench-attn-ck bench-attn-sage bench-attn-sage-triton test-bench \
         bench-edit bench-edit-sweep test-bench-edit krea2-recipe \
@@ -126,6 +126,7 @@ help:
 	@echo "  make test-warmup     Tests del parser/payload de chatbot-warmup"
 	@echo "  make test-rembg      Tests del parche de rembg (CPU + caché de sesión)"
 	@echo "  make test-choose-profile  Tests del asistente 'make up-interactive'"
+	@echo "  make test-ensure-config   Tests del estado de config.json antes de arrancar"
 	@echo ""
 	@echo "BENCHMARKS (anexan filas a docs/*.md; requieren GPU)"
 	@echo "  make bench-attn         Mide N gens (semilla fija) del backend activo"
@@ -218,6 +219,10 @@ up-interactive:
 
 test-choose-profile:
 	python3 -m unittest tests.test_choose_profile -v
+
+# Estado del data dir antes de Forge (VERSION_UID y JSON ilegibles).
+test-ensure-config:
+	python3 -m unittest tests.test_ensure_config -v
 
 # Atajo para quien prefiera make a ./start-gui.sh. Ninguno de los dos instala nada.
 gui:

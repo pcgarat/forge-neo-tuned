@@ -8,13 +8,8 @@ export COMMANDLINE_ARGS="$(echo "$COMMANDLINE_ARGS" | sed "s|/data|$data_dir|g")
 mkdir -p "$data_dir" "$data_dir/extensions" "$data_dir/models" "$data_dir/output" \
   "$data_dir/cache" "$data_dir/tmp"
 
-# Evitar JSONDecodeError: Forge lee config.json y falla si existe pero está vacío
-for f in config.json ui-config.json; do
-  path="$data_dir/$f"
-  if [ ! -f "$path" ] || [ ! -s "$path" ]; then
-    printf '{}' > "$path"
-  fi
-done
+# config.json/ui-config.json los prepara ensure_config_then_launch.py: un {} aquí
+# haría que verify_version pidiera confirmación por terminal en cada arranque.
 
 if [ -n "$EXTRA_ARGS" ]; then
   export COMMANDLINE_ARGS="$COMMANDLINE_ARGS $EXTRA_ARGS"
@@ -79,7 +74,16 @@ fi
 
 if [ "$(id -u)" -eq 0 ]; then
   # No hacer chown -R de todo DATA_PATH (incluye Models enormes).
-  # Solo rutas que Forge escribe en runtime + leftovers root.
+  # La raíz solo: compose crea DATA_PATH como root (create_host_path) y a partir
+  # de aquí escribe PUID (config.json y tmp/ los gestiona el wrapper).
+  chown "$puid:$pgid" "$data_dir" 2>/dev/null || true
+  # Carpetas vacías que crea el mkdir de arriba: Forge crea subcarpetas de modelo
+  # (models/ControlNet, …) y como PUID no podría escribir en una carpeta root.
+  for d in extensions models output cache tmp input; do
+    if [ -e "$data_dir/$d" ] && [ -z "$(find "$data_dir/$d" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+      chown "$puid:$pgid" "$data_dir/$d" 2>/dev/null || true
+    fi
+  done
   for d in output cache tmp; do
     if [ -e "$data_dir/$d" ]; then
       chown -R "$puid:$pgid" "$data_dir/$d" 2>/dev/null || true
