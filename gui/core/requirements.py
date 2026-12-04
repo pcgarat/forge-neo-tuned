@@ -123,7 +123,13 @@ def evaluate(snap: Snapshot) -> list[Requirement]:
                 ok=False,
                 level="blocking",
                 why=snap.gpu.detail or "No se detecta ninguna GPU NVIDIA utilizable.",
-                fix="Comprueba el driver con: nvidia-smi",
+                # El mensaje ya explica la causa concreta; el comando solo tiene
+                # sentido cuando el problema es que falta el driver.
+                fix=(
+                    "sudo reboot"
+                    if "no coincide" in (snap.gpu.detail or "")
+                    else "Comprueba el driver con: nvidia-smi"
+                ),
                 fix_docs="https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/",
             )
         )

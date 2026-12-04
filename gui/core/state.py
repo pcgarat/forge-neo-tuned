@@ -169,12 +169,17 @@ def gpu_state() -> GpuState:
     )
     if code != 0:
         detail = "No se pudo consultar la GPU con nvidia-smi."
-        lowered = (err or "").lower()
-        if "driver/library version mismatch" in lowered:
+        # nvidia-smi escribe este fallo en stdout, no en stderr: hay que mirar
+        # los dos o el usuario se queda con un mensaje genérico.
+        combined = f"{err or ''}\n{out or ''}".lower()
+        if "driver/library version mismatch" in combined:
             detail = (
-                "El driver cargado en memoria no coincide con la librería instalada. "
-                "Suele resolverse reiniciando."
+                "El driver cargado en memoria no coincide con el instalado en disco. "
+                "El módulo no se recarga en caliente mientras el escritorio usa la GPU: "
+                "hay que reiniciar la máquina."
             )
+        elif code == 18:
+            detail = "nvidia-smi arrancó pero no pudo hablar con el driver (código 18)."
         return GpuState(detail=detail)
     first = out.strip().splitlines()[0] if out.strip() else ""
     parts = [p.strip() for p in first.split(",")]
