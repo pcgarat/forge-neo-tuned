@@ -108,11 +108,6 @@ def container_state(name: str = "forge-neo") -> ContainerState:
     )
 
 
-def image_present(tag: str = "forge-neo:latest") -> bool:
-    code, _, _ = _run(["docker", "image", "inspect", tag])
-    return code == 0
-
-
 def image_info(tag: str = "forge-neo:latest") -> tuple[bool, str]:
     """(existe, tamaño legible). Cadena vacía si no se puede averiguar."""
     code, out, _ = _run(["docker", "image", "inspect", tag, "--format", "{{.Size}}"])
@@ -157,6 +152,23 @@ class GpuState:
         if self.vram_mb >= 12000:
             return "normal"
         return "8gb"
+
+
+def nvidia_runtime_present() -> bool:
+    """True si `docker info` tiene registrado el runtime `nvidia`.
+
+    No es lo mismo que `nvidia-persistenced`: el daemon solo evita un fallo al
+    arrancar la GPU; el runtime es lo que monta el dispositivo dentro del
+    contenedor.
+    """
+    code, out, _ = _run(["docker", "info", "--format", "{{json .Runtimes}}"])
+    if code != 0 or not out.strip():
+        return False
+    try:
+        runtimes = json.loads(out)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(runtimes, dict) and "nvidia" in runtimes
 
 
 def gpu_state() -> GpuState:
@@ -303,6 +315,8 @@ class Snapshot:
     env_exists: bool
     image_exists: bool = False
     image_size: str = ""
+    sage_image_exists: bool = False
+    nvidia_runtime: bool = False
     assets: list[Asset] = field(default_factory=list)
 
     @property
@@ -318,6 +332,7 @@ def snapshot(env: EnvFile, repo_root: Path) -> Snapshot:
     docker = docker_state()
     paths = project_paths(env, repo_root)
     image_exists, image_size = image_info()
+    sage_exists, _ = image_info("forge-neo:sage")
     return Snapshot(
         docker=docker,
         container=container_state(),
@@ -326,5 +341,7 @@ def snapshot(env: EnvFile, repo_root: Path) -> Snapshot:
         env_exists=env.exists(),
         image_exists=image_exists,
         image_size=image_size,
+        sage_image_exists=sage_exists,
+        nvidia_runtime=nvidia_runtime_present(),
         assets=assets(paths),
     )

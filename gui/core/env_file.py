@@ -1,13 +1,13 @@
 """Lectura y escritura del `.env` del repo.
 
 Se trabaja sobre el fichero y no sobre el entorno del proceso: compose lo lee de
-disco y `make` lo recarga con `ENV_LOAD` en cada receta, que además **pisa** lo
-que se pase por línea de comandos:
+disco y `make` lo recarga con `ENV_LOAD` en cada receta:
 
     ENV_LOAD = set -a && [ -f .env ] && . ./.env && set +a
 
-Por eso el modo avanzado guarda en `.env` en lugar de inyectar variables al
-invocar `make`: lo que se escribe aquí es lo que de verdad se aplica.
+Hay dos dueños del arranque. `_launch-model` (presets y `make run`) construye
+`EXTRA_ARGS` y pisa el del fichero. `make up` no: usa el que esté guardado. El
+modo avanzado escribe aquí y arranca con `make up`.
 """
 
 from __future__ import annotations
@@ -29,19 +29,42 @@ class Entry:
 
 def _unquote(value: str) -> str:
     value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+    if len(value) >= 2 and value[0] == value[-1] == '"':
+        return _unescape(value[1:-1])
+    if len(value) >= 2 and value[0] == value[-1] == "'":
         return value[1:-1]
     return value
 
 
-def _quote(value: str) -> str:
-    """Comillas dobles si el valor tiene espacios; el Makefile las necesita.
+def _unescape(inner: str) -> str:
+    out: list[str] = []
+    index = 0
+    while index < len(inner):
+        if inner[index] == "\\" and index + 1 < len(inner):
+            out.append(inner[index + 1])
+            index += 2
+        else:
+            out.append(inner[index])
+            index += 1
+    return "".join(out)
 
-    Se escapan `$`, `"` y `\\` para que `. ./.env` no expanda variables al cargar.
+
+def _quote(value: str) -> str:
+    """Siempre entre comillas dobles, para que `. ./.env` no ejecute el valor.
+
+    Un valor sin comillas como `1000;id` se interpreta como dos órdenes al hacer
+    `set -a && . ./.env`. Comillas dobles y escapar `$`, `` ` ``, `"` y `\\` lo
+    dejan como texto. Un salto de línea parte el fichero antes de que el shell
+    vea las comillas, así que se rechaza.
     """
-    if not any(ch in value for ch in " \t\"'$\\"):
-        return value
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")
+    if any(ch in value for ch in "\n\r\x00"):
+        raise ValueError("el valor no puede contener saltos de línea ni caracteres nulos")
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
     return f'"{escaped}"'
 
 

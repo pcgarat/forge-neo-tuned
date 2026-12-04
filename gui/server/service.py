@@ -31,6 +31,7 @@ class Task:
     title: str
     started_at: float
     lines: list[dict] = field(default_factory=list)
+    dropped: int = 0
     finished_at: float | None = None
     returncode: int | None = None
     cancelled: bool = False
@@ -44,25 +45,23 @@ class Task:
         return self.returncode == 0 and not self.cancelled
 
     def append(self, stream: str, text: str) -> None:
-        # El navegador consume un contador de líneas; truncar por delante le
-        # descoloca. Se recorta por detrás y se ajusta el offset con `dropped`.
         self.lines.append({"stream": stream, "text": text})
 
-    def as_json(self, since: int = 0) -> dict:
-        visible = self.lines[since:]
-        return {
-            "id": self.id,
-            "title": self.title,
-            "command": self.command.display(),
-            "running": self.running,
-            "returncode": self.returncode,
-            "ok": self.ok,
-            "cancelled": self.cancelled,
-            "sent": len(self.lines),
-            "since": since,
-            "lines": visible,
-            "elapsed": round((self.finished_at or time.time()) - self.started_at, 1),
-        }
+    def trim(self, limit: int) -> None:
+        """Recorta por delante y recuerda cuántas líneas se perdieron.
+
+        El cliente pide `since` como índice absoluto. Si se borra el principio
+        sin contarlo, un cliente que ya iba al día se queda mudo: su cursor
+        cae más allá del buffer recortado.
+        """
+        overflow = len(self.lines) - limit
+        if overflow > 0:
+            del self.lines[:overflow]
+            self.dropped += overflow
+
+    def view_since(self, since: int) -> tuple[list[dict], int]:
+        start = max(0, since - self.dropped)
+        return self.lines[start:], self.dropped + len(self.lines)
 
 
 MAX_LINES = 6000
@@ -124,10 +123,20 @@ class Service:
             )
             return task
 
+    def exclusive(self, fn):
+        """Ejecuta `fn` solo si no hay un comando en marcha, bajo el mismo candado.
+
+        Borrar el árbol de datos fuera de este candado se cruza con un `up -d`
+        que acaba de montar esa carpeta.
+        """
+        with self._lock:
+            if self.busy:
+                raise RuntimeError("ya hay un comando en marcha")
+            return fn()
+
     def _on_line(self, task: Task, line) -> None:
         task.append(line.stream, line.text)
-        if len(task.lines) > MAX_LINES:
-            del task.lines[: len(task.lines) - MAX_LINES]
+        task.trim(MAX_LINES)
 
     def _on_done(self, task: Task, result) -> None:
         task.finished_at = time.time()
@@ -135,7 +144,7 @@ class Service:
         task.cancelled = result.cancelled
 
     def cancel(self) -> bool:
-        if not self.busy:
-            return False
-        self._runner.cancel()
-        return True
+        with self._lock:
+            if not self.busy:
+                return False
+        return self._runner.cancel()

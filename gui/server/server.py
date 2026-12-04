@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from ..core import actions, catalog, make_commands, requirements
+from ..core import actions, catalog, make_commands, requirements, state
 from .service import Service
 
 STATIC_DIR = Path(__file__).resolve().parent
@@ -108,8 +108,6 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_static("app.css", "text/css; charset=utf-8")
         elif url.path == "/api/state":
             self._json(self._state_payload())
-        elif url.path == "/api/task":
-            self._json(self._task_payload(parse_qs(url.query)))
         elif url.path == "/api/logs":
             self._json(self._logs_payload(parse_qs(url.query)))
         else:
@@ -152,8 +150,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             handler(payload)
+        except ValueError as exc:
+            self._error(400, str(exc))
         except RuntimeError as exc:
             self._error(409, str(exc))
+        except actions.UnsafePathError as exc:
+            self._error(400, str(exc))
         except Exception as exc:  # noqa: BLE001 - el navegador necesita un mensaje, no un traceback
             self._error(500, f"{type(exc).__name__}: {exc}")
 
@@ -201,6 +203,7 @@ class Handler(BaseHTTPRequestHandler):
                 "driver": snap.gpu.driver,
                 "profile_hint": snap.gpu.profile_hint,
                 "persistenced": snap.gpu.persistenced,
+                "nvidia_runtime": snap.nvidia_runtime,
                 "detail": snap.gpu.detail,
             },
             "container": {
@@ -209,7 +212,11 @@ class Handler(BaseHTTPRequestHandler):
                 "status": snap.container.status,
                 "image": snap.container.image,
             },
-            "image": {"exists": snap.image_exists, "size": snap.image_size},
+            "image": {
+                "exists": snap.image_exists,
+                "size": snap.image_size,
+                "sage": snap.sage_image_exists,
+            },
             "env": {"exists": snap.env_exists, "values": public_env(svc.env.values())},
             "paths": {
                 "data": str(snap.paths.data_path),
@@ -277,6 +284,10 @@ class Handler(BaseHTTPRequestHandler):
                     }
                     for f in catalog.FLAGS
                 ],
+                "exclusive": {
+                    "vram": list(catalog.VRAM_FLAGS),
+                    "unet": list(catalog.UNET_FLAGS),
+                },
             },
             "task": _task_dict(task) if task else None,
             "busy": svc.busy,
@@ -286,16 +297,6 @@ class Handler(BaseHTTPRequestHandler):
             "webui": "http://localhost:7860",
         }
 
-    def _task_payload(self, query: dict) -> dict:
-        task = self.service.task
-        if task is None:
-            return {"task": None}
-        try:
-            since = max(0, int((query.get("since") or ["0"])[0]))
-        except ValueError:
-            since = 0
-        return {"task": task.as_json(since)}
-
     def _logs_payload(self, query: dict) -> dict:
         try:
             since = max(0, int((query.get("since") or ["0"])[0]))
@@ -304,8 +305,14 @@ class Handler(BaseHTTPRequestHandler):
         task = self.service.task
         if task is None:
             return {"lines": [], "done": True}
-        return {"lines": task.lines[since:], "sent": len(task.lines), "done": not task.running,
-                "returncode": task.returncode, "cancelled": task.cancelled}
+        lines, sent = task.view_since(since)
+        return {
+            "lines": lines,
+            "sent": sent,
+            "done": not task.running,
+            "returncode": task.returncode,
+            "cancelled": task.cancelled,
+        }
 
     # --- escrituras --------------------------------------------------------
 
@@ -314,8 +321,20 @@ class Handler(BaseHTTPRequestHandler):
         if preset is not None and preset not in {p.target for p in catalog.PRESETS}:
             self._error(400, f"preset desconocido: {preset}")
             return
+        from_env = bool(payload.get("from_env"))
         make_vars = validate_make_vars(payload.get("vars") or {})
-        command = make_commands.start(self.service.repo, preset, make_vars)
+        if from_env and (preset or make_vars):
+            raise ValueError("el arranque desde .env no admite preset ni ejes")
+        if any(item.startswith("ATTN=sage") for item in make_vars):
+            exists, _ = state.image_info("forge-neo:sage")
+            if not exists:
+                raise RuntimeError(
+                    "ATTN=sage necesita la imagen forge-neo:sage. "
+                    "Constrúyela antes (variante sage)."
+                )
+        command = make_commands.start(
+            self.service.repo, preset, make_vars, from_env=from_env
+        )
         task = self.service.run(command)
         self._json({"ok": True, "task": _task_dict(task)})
 
@@ -356,7 +375,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self.service.env.exists():
             actions.create_env(self.service.repo.root)
-        self.service.env.set_many({k: str(v) for k, v in changes.items()})
+        cleaned = {key: str(value) for key, value in changes.items()}
+        for key, value in cleaned.items():
+            if key in {"PUID", "PGID", "VIDEO_GID", "RENDER_GID"} and value and not value.isdigit():
+                raise ValueError(f"{key} tiene que ser un número")
+        self.service.env.set_many(cleaned)
         self._json({"ok": True, "env": public_env(self.service.env.values())})
 
     def _create_env(self, _payload: dict) -> None:
@@ -366,7 +389,6 @@ class Handler(BaseHTTPRequestHandler):
     def _remove(self, payload: dict) -> None:
         target = payload.get("target")
         svc = self.service
-        snap = svc.snapshot(force=True)
 
         if target == "container":
             task = svc.run(make_commands.remove_container(svc.repo))
@@ -379,23 +401,32 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if target == "extensions":
-            result = actions.remove_seeded_extensions(
-                svc.repo.root,
-                snap.paths.extensions_path,
-                actions.seeded_extension_names(svc.repo.root),
-            )
+            def drop_extensions():
+                fresh = svc.snapshot(force=True)
+                if fresh.container.running:
+                    raise RuntimeError("el contenedor está en marcha; páralo antes de borrar")
+                return actions.remove_seeded_extensions(
+                    svc.repo.root,
+                    fresh.paths.extensions_path,
+                    actions.seeded_extension_names(svc.repo.root),
+                )
+
+            result = svc.exclusive(drop_extensions)
             self._json({"ok": result.ok, "summary": result.summary(), "errors": result.errors})
             return
 
         if target == "data":
             # Doble comprobación: la UI ya exige escribir la ruta, pero el
             # servidor no se fía del cliente y la vuelve a comparar.
-            if payload.get("confirm") != str(snap.paths.data_path):
-                self._error(400, "la confirmación no coincide con la ruta de datos")
-                return
-            if svc.busy:
-                raise RuntimeError("hay un comando en marcha")
-            result = actions.remove_data(snap.paths.data_path, svc.repo.root)
+            def drop_data():
+                fresh = svc.snapshot(force=True)
+                if fresh.container.running:
+                    raise RuntimeError("el contenedor está en marcha; páralo antes de borrar")
+                if payload.get("confirm") != str(fresh.paths.data_path):
+                    raise ValueError("la confirmación no coincide con la ruta de datos")
+                return actions.remove_data(fresh.paths.data_path, svc.repo.root)
+
+            result = svc.exclusive(drop_data)
             self._json({"ok": result.ok, "summary": result.summary(), "errors": result.errors})
             return
 
@@ -462,6 +493,11 @@ def validate_make_vars(raw: dict) -> list[str]:
     out: list[str] = []
     for key, value in raw.items():
         key = key.upper()
+        if key == "WARMUP":
+            if str(value) != "1":
+                raise ValueError("WARMUP solo admite 1")
+            out.append("WARMUP=1")
+            continue
         if key not in AXIS_VALUES:
             raise ValueError(f"eje desconocido: {key}")
         if str(value) not in AXIS_VALUES[key]:

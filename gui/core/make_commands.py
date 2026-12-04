@@ -53,10 +53,27 @@ def build(repo: Repo, no_cache: bool = False, variant: str = "latest") -> Comman
 # --- Arranque y parada ------------------------------------------------------
 
 
-def start(repo: Repo, preset: str | None, make_vars: list[str] | None = None) -> Command:
-    """`make klein|krea2|wan|run` con los ejes que haya elegido la UI."""
+# Sin esto, `make` se queda en `docker compose logs -f` y la GUI no puede
+# lanzar otra orden: el hueco de la tarea no se libera nunca.
+_DETACH = "BENCH_DETACH=1"
+
+
+def start(
+    repo: Repo,
+    preset: str | None,
+    make_vars: list[str] | None = None,
+    *,
+    from_env: bool = False,
+) -> Command:
+    """Arranca con un perfil del Makefile, o con el `.env` si `from_env`.
+
+    Los perfiles (`klein`, `krea2`, `wan`, `run`) pasan por `_launch-model` y
+    sustituyen `EXTRA_ARGS`. `make up` no: es el camino del modo avanzado.
+    """
+    if from_env:
+        return up(repo)
     target = preset or "run"
-    argv = ["make", "--no-print-directory", target]
+    argv = ["make", "--no-print-directory", target, _DETACH]
     if make_vars:
         argv += list(make_vars)
     return Command(
@@ -73,7 +90,7 @@ def start(repo: Repo, preset: str | None, make_vars: list[str] | None = None) ->
 
 def up(repo: Repo) -> Command:
     return Command(
-        argv=["make", "--no-print-directory", "up"],
+        argv=["make", "--no-print-directory", "up", _DETACH],
         cwd=repo.root,
         title="Arrancar con el .env",
         detail="Sin ejes: usa el EXTRA_ARGS que ya esté guardado en .env.",
@@ -92,7 +109,7 @@ def down(repo: Repo) -> Command:
 
 def restart(repo: Repo) -> Command:
     return Command(
-        argv=["make", "--no-print-directory", "restart"],
+        argv=["make", "--no-print-directory", "restart", _DETACH],
         cwd=repo.root,
         title="Reiniciar",
         detail=(

@@ -63,6 +63,23 @@ class TestEnvFile(unittest.TestCase):
     def test_escapa_dolar_para_que_al_cargar_no_expanda(self):
         self.env.set_many({"RUTA": "$HOME/x"})
         self.assertIn('"\\$HOME/x"', self.path.read_text(encoding="utf-8"))
+        self.assertEqual(self.env.values()["RUTA"], "$HOME/x")
+
+    def test_un_punto_y_coma_no_se_ejecuta_al_cargar(self):
+        import subprocess
+
+        self.env.set_many({"EXTRA_ARGS": "ok;touch pwned"})
+        subprocess.run(
+            ["bash", "-c", "set -a && . ./.env && set +a"],
+            cwd=self.tmp.name,
+            check=True,
+        )
+        self.assertFalse((Path(self.tmp.name) / "pwned").exists())
+        self.assertEqual(self.env.values()["EXTRA_ARGS"], "ok;touch pwned")
+
+    def test_rechaza_saltos_de_linea(self):
+        with self.assertRaises(ValueError):
+            self.env.set_many({"PUID": "1\ntouch pwned"})
 
     def test_copy_example_no_sobrescribe(self):
         self.assertFalse(copy_example(self.path, self.path))
@@ -82,12 +99,23 @@ class TestCommands(unittest.TestCase):
         repo = Repo(Path("/repo"))
         cmd = start(repo, "krea2", ["ATTN=ck", "TE=gpu"])
         self.assertEqual(
-            cmd.argv, ["make", "--no-print-directory", "krea2", "ATTN=ck", "TE=gpu"]
+            cmd.argv,
+            ["make", "--no-print-directory", "krea2", "BENCH_DETACH=1", "ATTN=ck", "TE=gpu"],
         )
 
     def test_start_sin_preset_usa_run(self):
         repo = Repo(Path("/repo"))
-        self.assertEqual(start(repo, None).argv[-1], "run")
+        self.assertEqual(
+            start(repo, None).argv,
+            ["make", "--no-print-directory", "run", "BENCH_DETACH=1"],
+        )
+
+    def test_start_desde_env_usa_up_sin_ejes(self):
+        repo = Repo(Path("/repo"))
+        self.assertEqual(
+            start(repo, None, from_env=True).argv,
+            ["make", "--no-print-directory", "up", "BENCH_DETACH=1"],
+        )
 
     def test_build_usa_el_compose_del_repo(self):
         repo = Repo(Path("/repo"))
@@ -231,6 +259,14 @@ class TestActions(unittest.TestCase):
         self.assertTrue(result.ok, result.errors)
         self.assertFalse(data.exists())
 
+    def test_remove_data_rechaza_una_carpeta_personal_con_ficheros(self):
+        home = Path(self.tmp.name) / "casa" / "secreto"
+        home.mkdir(parents=True)
+        (home / "id_rsa").write_text("no", encoding="utf-8")
+        with self.assertRaises(actions.UnsafePathError):
+            actions.remove_data(home, self.root)
+        self.assertTrue((home / "id_rsa").exists())
+
     def test_remove_data_inexistente_no_falla(self):
         result = actions.remove_data(Path(self.tmp.name) / "no-existe" / "x", self.root)
         self.assertTrue(result.ok)
@@ -268,6 +304,7 @@ class TestRequirements(unittest.TestCase):
             env_exists=True,
             image_exists=True,
             image_size="11.8 GB",
+            nvidia_runtime=True,
         )
         defaults.update(overrides)
         return state.Snapshot(**defaults)
@@ -307,12 +344,146 @@ class TestRequirements(unittest.TestCase):
         self.assertFalse(reqs["persistenced"].blocking)
         self.assertEqual(requirements.blockers(requirements.evaluate(snap)), [])
 
+    def test_el_runtime_nvidia_no_depende_de_persistenced(self):
+        from gui.core import requirements, state
+
+        sin_runtime = self._snapshot(
+            gpu=state.GpuState(available=True, name="RTX", vram_mb=8000, persistenced=True),
+            nvidia_runtime=False,
+        )
+        reqs = {r.key: r for r in requirements.evaluate(sin_runtime)}
+        self.assertFalse(reqs["toolkit"].ok)
+        self.assertFalse(reqs["toolkit"].blocking)
+
+        con_runtime = self._snapshot(
+            gpu=state.GpuState(available=True, name="RTX", vram_mb=8000, persistenced=False),
+            nvidia_runtime=True,
+        )
+        reqs = {r.key: r for r in requirements.evaluate(con_runtime)}
+        self.assertTrue(reqs["toolkit"].ok)
+        self.assertFalse(reqs["persistenced"].blocking)
+
     def test_sin_imagen_bloquea(self):
         from gui.core import requirements
 
         snap = self._snapshot(image_exists=False, image_size="")
         keys = [r.key for r in requirements.blockers(requirements.evaluate(snap))]
         self.assertIn("image", keys)
+
+
+class TestEstado(unittest.TestCase):
+    """El parser de docker y nvidia-smi, con la salida fingida."""
+
+    def _patch(self, responses):
+        from unittest.mock import patch
+
+        from gui.core import state
+
+        def fake(argv):
+            for needle, result in responses:
+                if needle in argv:
+                    return result
+            return 1, "", f"sin fingir: {argv}"
+
+        return patch("gui.core.state._run", fake)
+
+    def test_el_mismatch_del_driver_se_lee_aunque_venga_por_stdout(self):
+        from gui.core import state
+
+        with self._patch([
+            ("nvidia-smi", (18, "Driver/library version mismatch\n", "")),
+        ]):
+            gpu = state.gpu_state()
+        self.assertFalse(gpu.available)
+        self.assertIn("no coincide", gpu.detail)
+
+    def test_docker_sin_permiso_no_se_confunde_con_ausente(self):
+        from gui.core import state
+
+        with self._patch([
+            ("{{.ServerVersion}}", (1, "", "permission denied while trying to connect")),
+        ]):
+            docker = state.docker_state()
+        self.assertTrue(docker.installed)
+        self.assertTrue(docker.permission_denied)
+        self.assertFalse(docker.daemon_ok)
+
+    def test_el_contenedor_en_marcha_se_lee_del_inspect(self):
+        from gui.core import state
+
+        with self._patch([
+            ("{{json .State}}", (0, '{"Running": true, "Status": "running"}', "")),
+            ("{{.Config.Image}}", (0, "forge-neo:latest\n", "")),
+        ]):
+            container = state.container_state()
+        self.assertTrue(container.running)
+        self.assertEqual(container.image, "forge-neo:latest")
+
+    def test_runtime_nvidia_y_la_imagen_sage(self):
+        from gui.core import state
+
+        with self._patch([
+            ("{{json .Runtimes}}", (0, '{"runc": {}, "nvidia": {"path": "nvidia-container-runtime"}}', "")),
+        ]):
+            self.assertTrue(state.nvidia_runtime_present())
+        with self._patch([
+            ("forge-neo:sage", (1, "", "missing")),
+            ("forge-neo:latest", (0, "11811160064\n", "")),
+        ]):
+            self.assertEqual(state.image_info("forge-neo:sage"), (False, ""))
+            exists, size = state.image_info()
+        self.assertTrue(exists)
+        self.assertIn("GB", size)
+
+
+class TestServicio(unittest.TestCase):
+    def test_el_cursor_de_logs_sobrevive_al_recorte(self):
+        from gui.core.commands import Command
+        from gui.server.service import MAX_LINES, Task
+
+        task = Task(
+            id="a",
+            command=Command(argv=["true"], cwd=Path("."), title="t"),
+            title="t",
+            started_at=0,
+        )
+        total = MAX_LINES + 10
+        for index in range(total):
+            task.append("stdout", str(index))
+            task.trim(MAX_LINES)
+        lines, sent = task.view_since(MAX_LINES)
+        self.assertEqual(sent, total)
+        self.assertEqual([line["text"] for line in lines], [str(i) for i in range(MAX_LINES, total)])
+
+    def test_no_hay_dos_comandos_y_cancelar_sin_proceso_no_miente(self):
+        from gui.core.commands import Command
+        from gui.core.runner import Result
+        from gui.server.service import Service
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        service = Service(Path(tmp.name))
+
+        class Hold:
+            def start(self, argv, cwd, on_line=None, on_done=None, env=None):
+                self.on_done = on_done
+
+            def cancel(self):
+                return True
+
+        holder = Hold()
+        service._runner = holder
+        command = Command(argv=["true"], cwd=Path(tmp.name), title="t")
+        service.run(command)
+        self.assertTrue(service.busy)
+        with self.assertRaises(RuntimeError):
+            service.run(command)
+        with self.assertRaises(RuntimeError):
+            service.exclusive(lambda: None)
+        self.assertTrue(service.cancel())
+        holder.on_done(Result(returncode=0, duration_s=0.1))
+        self.assertFalse(service.busy)
+        self.assertFalse(service.cancel())
 
 
 if __name__ == "__main__":

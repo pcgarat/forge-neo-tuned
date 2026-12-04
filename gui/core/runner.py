@@ -72,16 +72,16 @@ class Runner:
         proc = self._proc
         return proc is not None and proc.poll() is None
 
-    def cancel(self) -> None:
+    def cancel(self) -> bool:
         """Como Ctrl+C: SIGINT al grupo de procesos.
 
         `docker compose build` lanza hijos; con SIGINT al grupo (start_new_session)
-        se para todo, no solo el padre.
+        se para todo, no solo el padre. Devuelve False si ya no hay proceso.
         """
         with self._lock:
             proc = self._proc
             if proc is None or proc.poll() is not None:
-                return
+                return False
             self._cancel.set()
             try:
                 os.killpg(os.getpgid(proc.pid), signal.SIGINT)
@@ -90,6 +90,7 @@ class Runner:
                     proc.terminate()
                 except ProcessLookupError:
                     pass
+            return True
 
     def wait(self, timeout: float | None = None) -> bool:
         """Bloquea hasta que termine. Para tests y para el cierre de la app."""

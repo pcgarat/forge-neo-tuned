@@ -145,6 +145,21 @@ def human_size(num_bytes: int) -> str:
     return f"{size:.1f} TB"
 
 
+# Un árbol de Forge tiene alguna de estas piezas. Sin ellas, y con ficheros
+# dentro, no se borra: DATA_PATH podría apuntar a una carpeta personal.
+_DATA_MARKERS = ("models", "output", "config.json", "extensions")
+
+
+def _looks_like_forge_data(root: Path) -> bool:
+    try:
+        children = list(root.iterdir())
+    except OSError:
+        return False
+    if not children:
+        return True
+    return any((root / name).exists() for name in _DATA_MARKERS)
+
+
 def remove_data(data_dir: Path, repo_root: Path) -> ActionResult:
     """Borra el árbol de datos completo. La operación más destructiva de la GUI."""
     result = ActionResult(title="Eliminar el árbol de datos")
@@ -154,6 +169,11 @@ def remove_data(data_dir: Path, repo_root: Path) -> ActionResult:
         return result
     if _is_dangerous(root, Path(repo_root)):
         raise UnsafePathError(f"ruta de datos demasiado amplia: {root}")
+    if not _looks_like_forge_data(root):
+        raise UnsafePathError(
+            f"{root} tiene ficheros y no parece un árbol de Forge "
+            "(falta models/, output/, extensions/ o config.json)"
+        )
     try:
         shutil.rmtree(root)
     except OSError as exc:

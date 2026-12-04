@@ -134,8 +134,8 @@ def evaluate(snap: Snapshot) -> list[Requirement]:
             )
         )
 
-    # NVIDIA Container Toolkit: se comprueba por el socket y por la config de runc.
-    toolkit_ok = snap.gpu.available and snap.gpu.persistenced
+    # El runtime `nvidia` de Docker, no el daemon de persistencia: son cosas distintas.
+    toolkit_ok = snap.nvidia_runtime
     reqs.append(
         Requirement(
             key="toolkit",
@@ -143,8 +143,12 @@ def evaluate(snap: Snapshot) -> list[Requirement]:
             ok=toolkit_ok,
             level="degraded",
             why=(
-                "Es lo que deja a Docker montar la GPU dentro del contenedor. Si falta, "
-                "el contenedor arranca sin GPU y Forge falla al cargar el modelo."
+                "Docker tiene el runtime nvidia, que monta la GPU dentro del contenedor."
+                if toolkit_ok
+                else (
+                    "Docker no tiene registrado el runtime nvidia. Sin él el contenedor "
+                    "arranca sin GPU y Forge falla al cargar el modelo."
+                )
             ),
             fix=(
                 "Si no lo tienes, instálalo así y reinicia Docker:\n"

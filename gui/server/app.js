@@ -18,7 +18,6 @@
       if (key === "class") node.className = value;
       else if (key === "text") node.textContent = value;
       else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
-      else if (key === "html") node.innerHTML = value;
       else node.setAttribute(key, value === true ? "" : value);
     }
     for (const child of children.flat()) {
@@ -86,11 +85,10 @@
       running: snap.container.running,
       exists: snap.container.exists,
       image: snap.image.exists,
+      sage: snap.image.sage,
       env: snap.env.exists,
-      models: snap.models.map((m) => m.count),
       seeded: snap.seeded_extensions.length,
-      data: snap.data_size,
-      size: snap.image.size,
+      runtime: snap.gpu.nvidia_runtime,
     });
   }
 
@@ -380,6 +378,7 @@
         const vars = {};
         if (attn !== "flash") vars.ATTN = attn;
         if (te) vars.TE = te;
+        if (apiToggle.checked) vars.WARMUP = "1";
         post("/api/start", { preset: preset.target, vars });
       }, "btn-accent", !snap.ready));
   }
@@ -407,6 +406,25 @@
         el("span", {}, axis.title, el("span", { class: "hint", text: ` · ${axis.help}` })), select));
     });
 
+    const saved = (snap.env.values.EXTRA_ARGS || "").trim().split(/\s+/).filter(Boolean);
+    const savedSet = new Set(saved);
+    const hasSaved = saved.length > 0;
+    const exclusive = snap.catalog.exclusive || { vram: [], unet: [] };
+    const known = new Set(snap.catalog.flags.map((flag) => flag.flag));
+
+    function savedChecked(flag) {
+      const group = exclusive.vram.includes(flag) ? exclusive.vram
+        : exclusive.unet.includes(flag) ? exclusive.unet : null;
+      if (!group) return savedSet.has(flag);
+      const present = group.filter((item) => savedSet.has(item));
+      return present.length ? present[present.length - 1] === flag : false;
+    }
+
+    function valueAfter(flag) {
+      const index = saved.indexOf(flag);
+      return index >= 0 && index + 1 < saved.length ? saved[index + 1] : "";
+    }
+
     const flagControls = {};
     const groups = {};
     snap.catalog.flags.forEach((flag) => {
@@ -419,40 +437,78 @@
         ...flags.map((flag) => {
           let control;
           if (flag.kind === "switch") {
-            control = el("input", { type: "checkbox", checked: flag.default_on ? true : null });
+            const on = hasSaved ? savedChecked(flag.flag) : flag.default_on;
+            control = el("input", { type: "checkbox", checked: on ? true : null });
             flagControls[flag.flag] = control;
+            control.addEventListener("change", () => {
+              if (!control.checked) return;
+              const groupFlags = exclusive.vram.includes(flag.flag) ? exclusive.vram
+                : exclusive.unet.includes(flag.flag) ? exclusive.unet : null;
+              if (!groupFlags) return;
+              groupFlags.forEach((other) => {
+                if (other !== flag.flag && flagControls[other]) flagControls[other].checked = false;
+              });
+            });
             return el("div", { class: "stack", style: "gap:2px" },
               el("label", { class: "switch" }, control, el("span", { class: "track" }),
                 el("span", { class: "sub", text: flag.title })),
               el("p", { class: "small", style: "margin-left:48px", text: flag.help }));
           }
           if (flag.kind === "choice") {
-            control = el("select", {}, ...flag.choices.map((choice) => el("option", { value: choice, text: choice })));
+            const current = valueAfter(flag.flag);
+            control = el("select", {},
+              el("option", { value: "", text: "no fijar" }),
+              ...flag.choices.map((choice) => el("option", {
+                value: choice,
+                text: choice,
+                selected: choice === current ? true : null,
+              })));
           } else {
-            control = el("input", { type: "text", placeholder: flag.value_help || "" });
+            control = el("input", {
+              type: "text",
+              placeholder: flag.value_help || "",
+              value: valueAfter(flag.flag),
+            });
           }
           flagControls[flag.flag] = control;
           return el("label", { class: "field" }, el("span", {}, flag.title), control,
             el("span", { class: "small dim", text: flag.help }));
         })));
 
-    const extra = el("input", { type: "text", class: "mono", placeholder: "--reserve-vram 2 --mmap-torch-files" });
-    extra.value = (snap.env.values.EXTRA_ARGS || "").trim();
+    const extra = el("input", { type: "text", class: "mono", placeholder: "flags que no estén en la lista" });
+    extra.value = saved.filter((token, index) => {
+      if (known.has(token)) return false;
+      if (index > 0 && known.has(saved[index - 1])) {
+        const spec = snap.catalog.flags.find((flag) => flag.flag === saved[index - 1]);
+        if (spec && spec.kind !== "switch") return false;
+      }
+      return true;
+    }).join(" ");
 
     function compose() {
-      const tokens = extra.value.trim() ? extra.value.trim().split(/\s+/) : [];
-      const add = (flag) => { if (!tokens.includes(flag)) tokens.push(flag); };
-      Object.entries(flagControls).forEach(([flag, control]) => {
-        if (control.type === "checkbox") {
-          if (control.checked && !flag.includes("listen") && !flag.includes("api") && !flag.includes("pin") && !flag.includes("mmap") && flag !== "--cuda-malloc" && flag !== "--cuda-stream") add(flag);
-        } else if (control.tagName === "SELECT") {
-          add(flag); add(control.value);
-        } else if (control.value.trim()) {
-          add(flag); add(control.value.trim());
+      const out = [];
+      const vram = [];
+      const unet = [];
+      snap.catalog.flags.forEach((flag) => {
+        const control = flagControls[flag.flag];
+        if (!control) return;
+        if (flag.kind === "switch") {
+          if (!control.checked) return;
+          if (exclusive.vram.includes(flag.flag)) vram.push(flag.flag);
+          else if (exclusive.unet.includes(flag.flag)) unet.push(flag.flag);
+          else out.push(flag.flag);
+          return;
         }
+        const value = control.value.trim();
+        if (!value) return;
+        out.push(flag.flag, value);
       });
-      // Los perfiles son excluyentes: solo el último marcado tiene sentido.
-      return tokens;
+      if (vram.length) out.push(vram[vram.length - 1]);
+      if (unet.length) out.push(unet[unet.length - 1]);
+      extra.value.trim().split(/\s+/).filter(Boolean).forEach((token) => {
+        if (!known.has(token) && !out.includes(token)) out.push(token);
+      });
+      return out;
     }
 
     return el("div", { class: "stack" },
@@ -466,19 +522,22 @@
         el("p", { class: "small", text: "Se añaden tal cual. Útil para flags que no estén en la lista; no se valida lo que escribas." }),
         extra),
       el("div", { class: "banner banner-info" },
-        el("h3", { text: "Se guarda en .env" }),
-        el("p", { class: "small", text: "El Makefile recarga ese fichero en cada orden y pisa lo que se pase por línea de comandos; por eso el modo avanzado escribe ahí." })),
+        el("h3", { text: "Dos formas de arrancar, y no se mezclan" }),
+        el("p", { class: "small", text: "Con los ejes en su valor por defecto se guarda EXTRA_ARGS y se usa make up: el .env sí se aplica. Si cambias un eje, el Makefile construye su perfil y sustituye EXTRA_ARGS; los interruptores de esta pantalla no entran en ese arranque." })),
       el("div", { class: "row wrap" },
         actionButton("Guardar en .env", async () => {
           await post("/api/env", { changes: { EXTRA_ARGS: compose().join(" ") } });
         }, "btn-ghost"),
         actionButton("Guardar y arrancar", async () => {
-          await post("/api/env", { changes: { EXTRA_ARGS: compose().join(" ") } });
           const vars = {};
           Object.entries(values).forEach(([key, select]) => {
-            if (select.value && select.value !== "auto" && select.value !== "on") vars[key] = select.value;
+            const axis = snap.catalog.axes.find((item) => item.key === key);
+            if (select.value && axis && select.value !== axis.default) vars[key] = select.value;
           });
-          await post("/api/start", { vars });
+          const saved = await post("/api/env", { changes: { EXTRA_ARGS: compose().join(" ") } });
+          if (!saved) return;
+          if (Object.keys(vars).length) await post("/api/start", { vars });
+          else await post("/api/start", { from_env: true });
         }, "btn-accent", !snap.ready)));
   }
 
@@ -502,10 +561,12 @@
 
     const back = el("button", { class: "btn btn-ghost", text: "Atrás", disabled: step === 0 ? true : null,
       onclick: () => { state.installStep = Math.max(0, step - 1); state.forceRender = true; renderViewContent(state.snap); } });
-    // El paso de requisitos no deja avanzar mientras haya algo que bloquea: de
-    // nada sirve elegir rutas si el contenedor no podrá usar la GPU.
-    const blockedHere = step === 0 && (snap.blockers || []).length > 0;
+    // Solo Docker, Compose y la GPU paran el paso 0. El .env y la imagen se
+    // crean en los pasos siguientes: si también bloquearan, un clon nuevo no
+    // podría salir de aquí.
+    const blockedHere = step === 0 && externalBlockers(snap).length > 0;
     const next = el("button", { class: "btn btn-accent", text: step === 4 ? "Terminar" : "Continuar",
+      "data-blocked": blockedHere ? "1" : null,
       disabled: blockedHere ? true : null,
       onclick: () => {
         if (step === 1) savePaths();
@@ -524,16 +585,29 @@
       el("div", { class: "row" }, back, el("span", { class: "spacer" }), next));
   }
 
+  function externalBlockers(snap) {
+    return (snap.blockers || []).filter((key) => key === "docker" || key === "compose" || key === "gpu");
+  }
+
   function installRequirements(snap) {
-    const blocked = snap.blockers.length > 0;
+    const external = externalBlockers(snap);
+    const later = (snap.blockers || []).filter((key) => key === "env" || key === "image");
+    let banner;
+    if (external.length) {
+      banner = el("div", { class: "banner banner-err" }, el("h3", { text: "Todavía no puedes continuar" }),
+        el("p", { class: "small", text: "Falta Docker, Compose o una GPU utilizable. El .env y la imagen se resuelven más adelante." }),
+        refreshButton());
+    } else if (later.length) {
+      banner = el("div", { class: "banner banner-info" }, el("h3", { text: "Puedes continuar" }),
+        el("p", { class: "small", text: "El fichero .env y la imagen se crean en los pasos siguientes. Los avisos amarillos no paran el asistente." }));
+    } else {
+      banner = el("div", { class: "banner banner-info" }, el("h3", { text: "Lo imprescindible está en su sitio" }),
+        el("p", { class: "small", text: "Los avisos amarillos no impiden arrancar, pero conviene leerlos." }));
+    }
     return [
       el("p", { class: "small", text: "La app comprueba los requisitos pero no instala nada del sistema: los comandos que aparecen aquí los ejecutas tú. Es la única parte que pide permisos de administrador." }),
       ...snap.requirements.flatMap(requirementRow),
-      blocked
-        ? el("div", { class: "banner banner-err" }, el("h3", { text: "Todavía no puedes continuar" }),
-            el("p", { class: "small", text: "Resuelve lo marcado como BLOQUEA y vuelve a comprobar." }), refreshButton())
-        : el("div", { class: "banner banner-info" }, el("h3", { text: "Lo imprescindible está en su sitio" }),
-            el("p", { class: "small", text: "Los avisos amarillos no impiden arrancar, pero conviene leerlos." })),
+      banner,
     ];
   }
 
@@ -616,7 +690,7 @@
     return [
       el("div", { class: "card stack" }, el("h2", { class: "section", text: "Arrancar con el perfil automático" }),
         el("p", { class: "small", text: "Es el mismo arranque que 'make up': usa el EXTRA_ARGS del .env." }),
-        actionButton("Arrancar ahora", () => post("/api/start", {}), "btn-accent")),
+        actionButton("Arrancar ahora", () => post("/api/start", { from_env: true }), "btn-accent")),
       el("div", { class: "banner banner-info" }, el("h3", { text: "Después del primer arranque" }),
         el("p", { class: "small", text: "La WebUI tarda un par de minutos en cargar los modelos. Si :7860 responde en blanco, espera." })),
     ];
@@ -702,7 +776,13 @@
     el("button", { class: "btn btn-ghost", text: "Volver a comprobar", onclick: () => poll() });
 
   function actionButton(label, handler, cls = "btn-ghost", disabled = false) {
-    return el("button", { class: `btn ${cls}`, text: label, disabled: disabled ? true : null, onclick: handler });
+    return el("button", {
+      class: `btn ${cls}`,
+      text: label,
+      disabled: disabled ? true : null,
+      "data-blocked": disabled ? "1" : null,
+      onclick: handler,
+    });
   }
 
   async function post(path, body = {}) {
@@ -724,13 +804,14 @@
     state.task = task;
     state.lines = 0;
     state.cancelled = false;
+    state.pumpGen = (state.pumpGen || 0) + 1;
     $("#console").replaceChildren();
     $("#console-title").textContent = task.title || "Consola";
     $("#console-state").textContent = "en marcha";
     $("#console-state").className = "pill pill-warn";
     $("#btn-cancel").hidden = false;
     setConsoleCollapsed(false);
-    pump();
+    pump(state.pumpGen);
   }
 
   function setConsoleCollapsed(collapsed) {
@@ -738,9 +819,11 @@
     $("#btn-toggle").textContent = collapsed ? "Mostrar" : "Ocultar";
   }
 
-  async function pump() {
+  async function pump(gen) {
+    if (gen !== state.pumpGen) return;
     try {
       const data = await api(`/api/logs?since=${state.lines}`);
+      if (gen !== state.pumpGen) return;
       appendLines(data.lines || []);
       state.lines = data.sent ?? state.lines + (data.lines || []).length;
       if (data.done) {
@@ -748,7 +831,7 @@
         return;
       }
     } catch { /* el servidor puede estar cerrando: se reintenta */ }
-    setTimeout(pump, 400);
+    setTimeout(() => pump(gen), 400);
   }
 
   function appendLines(lines) {
@@ -785,7 +868,8 @@
       $("#btn-cancel").hidden = false;
     }
     document.querySelectorAll(".btn-accent").forEach((button) => {
-      if (snap.busy) button.disabled = true;
+      if (button.dataset.blocked === "1") return;
+      button.disabled = !!snap.busy;
     });
   }
 
@@ -806,7 +890,10 @@
   $("#btn-quit").addEventListener("click", async () => {
     if (!window.confirm("¿Cerrar la GUI? El contenedor seguirá como esté.")) return;
     await post("/api/quit");
-    document.body.innerHTML = '<p style="padding:40px;color:#9AA3AF">GUI cerrada. Puedes cerrar esta pestaña.</p>';
+    document.body.replaceChildren(el("p", {
+      style: "padding:40px;color:#9AA3AF",
+      text: "GUI cerrada. Puedes cerrar esta pestaña.",
+    }));
   });
 
   poll();
