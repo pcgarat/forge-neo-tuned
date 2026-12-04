@@ -1,0 +1,814 @@
+/* GUI de Forge Neo. Sin dependencias: DOM a mano y fetch a la API local.
+   Todo el texto que llega del servidor se inserta con textContent, nunca con
+   innerHTML: la salida de docker puede contener cualquier cosa. */
+
+(() => {
+  "use strict";
+
+  const TOKEN = document.documentElement.dataset.token;
+  const state = { view: "status", snap: null, task: null, lines: 0, cancelled: false };
+  const $ = (sel, root = document) => root.querySelector(sel);
+
+  // ---------------------------------------------------------------- utilidades
+
+  function el(tag, attrs = {}, ...children) {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs)) {
+      if (value === null || value === undefined || value === false) continue;
+      if (key === "class") node.className = value;
+      else if (key === "text") node.textContent = value;
+      else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+      else if (key === "html") node.innerHTML = value;
+      else node.setAttribute(key, value === true ? "" : value);
+    }
+    for (const child of children.flat()) {
+      if (child === null || child === undefined || child === false) continue;
+      node.append(child.nodeType ? child : document.createTextNode(String(child)));
+    }
+    return node;
+  }
+
+  async function api(path, options = {}) {
+    const init = { method: options.method || "GET", headers: {} };
+    if (init.method !== "GET") {
+      init.headers["Content-Type"] = "application/json";
+      init.headers["X-Token"] = TOKEN;
+      init.body = JSON.stringify(options.body || {});
+    }
+    const res = await fetch(path, init);
+    let data = {};
+    try { data = await res.json(); } catch { /* respuesta sin cuerpo */ }
+    if (!res.ok) throw new Error(data.error || `Error ${res.status}`);
+    return data;
+  }
+
+  function toast(message, kind = "") {
+    let host = $(".toasts");
+    if (!host) { host = el("div", { class: "toasts" }); document.body.append(host); }
+    const node = el("div", { class: `toast ${kind}`, text: message });
+    host.append(node);
+    setTimeout(() => node.remove(), 4200);
+  }
+
+  function copy(text) {
+    navigator.clipboard.writeText(text).then(
+      () => toast("Copiado al portapapeles"),
+      () => toast("No se pudo copiar", "err"),
+    );
+  }
+
+  const codeBlock = (text) =>
+    el("div", { class: "code" },
+      el("code", { text }),
+      el("button", { class: "copy", title: "Copiar", text: "copiar", onclick: () => copy(text) }));
+
+  const dot = (kind) => el("span", { class: `gauge-dot dot-${kind}` });
+
+  // ---------------------------------------------------------------- estado
+
+  async function poll() {
+    try {
+      const data = await api("/api/state");
+      state.snap = data;
+      renderInstrument(data);
+      renderViewContent(data);
+      updateTaskUi(data);
+    } catch (err) {
+      console.warn(err);
+    }
+  }
+
+  // Reconstruir la vista en cada refresco borraría lo que el usuario está
+  // escribiendo. Se repinta solo cuando cambia algo que la vista muestra.
+  function signature(snap) {
+    return JSON.stringify({
+      req: snap.requirements.map((r) => [r.key, r.ok]),
+      running: snap.container.running,
+      exists: snap.container.exists,
+      image: snap.image.exists,
+      env: snap.env.exists,
+      models: snap.models.map((m) => m.count),
+      seeded: snap.seeded_extensions.length,
+      data: snap.data_size,
+      size: snap.image.size,
+    });
+  }
+
+  function renderInstrument(snap) {
+    const host = $("#instrument");
+    host.replaceChildren(
+      gauge(snap.gpu.available ? "ok" : "err", "GPU",
+        snap.gpu.available ? `${snap.gpu.name} · ${snap.gpu.vram_mb} MB` : "no detectada"),
+      gauge(dockerKind(snap), "Docker", dockerText(snap)),
+      gauge(snap.container.running ? "ok" : snap.container.exists ? "warn" : "idle", "Servicio",
+        snap.container.running ? "en marcha" : snap.container.exists ? "parado" : "sin contenedor"),
+      gauge(snap.image.exists ? "ok" : "idle", "Imagen",
+        snap.image.exists ? snap.image.size || "construida" : "no construida"),
+    );
+    $("#repo-name").textContent = snap.repo;
+  }
+
+  function gauge(kind, key, value) {
+    return el("div", { class: "gauge" },
+      dot(kind),
+      el("span", { class: "gauge-key", text: key }),
+      el("span", { class: "gauge-val", text: value, title: value }));
+  }
+
+  const dockerKind = (snap) =>
+    !snap.docker.installed || snap.docker.permission_denied || !snap.docker.daemon ? "err" : "ok";
+  const dockerText = (snap) => {
+    if (!snap.docker.installed) return "no instalado";
+    if (snap.docker.permission_denied) return "sin permiso";
+    if (!snap.docker.daemon) return "daemon parado";
+    return snap.docker.version || "listo";
+  };
+
+  // ---------------------------------------------------------------- navegación
+
+  function go(view) {
+    state.view = view;
+    state.forceRender = true;
+    document.querySelectorAll(".nav-item").forEach((button) => {
+      button.toggleAttribute("aria-current", button.dataset.view === view);
+      if (button.dataset.view === view) button.setAttribute("aria-current", "page");
+    });
+    renderViewContent(state.snap);
+  }
+
+  function renderViewContent(snap) {
+    if (!snap) return;
+    const sig = signature(snap);
+    // `force` lo usan navegación y acciones; los sondeos periódicos no repintan
+    // si nada ha cambiado (protege los formularios a medio rellenar).
+    if (sig === state.sig && !state.forceRender) return;
+    state.sig = sig;
+    state.forceRender = false;
+    const host = $("#content");
+    const builders = {
+      status: viewStatus, launch: viewLaunch, install: viewInstall, uninstall: viewUninstall,
+    };
+    host.replaceChildren(builders[state.view](snap));
+  }
+
+  // ---------------------------------------------------------------- vista: estado
+
+  function viewStatus(snap) {
+    const blockers = snap.blockers || [];
+    const blocked = blockers.length > 0;
+
+    const hero = el("div", { class: "stack" },
+      el("p", { class: "eyebrow", text: "Estado" }),
+      el("h1", { class: "hero", text: "Forge Neo" }),
+      el("p", {
+        text: blocked
+          ? `Faltan ${blockers.length} requisito${blockers.length === 1 ? "" : "s"} para arrancar. Cada uno lleva su comando.`
+          : snap.container.running
+            ? "El servicio está en marcha. La WebUI te espera en el navegador."
+            : snap.image.exists
+              ? "Todo listo: imagen construida y GPU respondiendo."
+              : "Requisitos cubiertos. Falta construir la imagen (20-30 min la primera vez).",
+      }));
+
+    const wrappers = [];
+
+    if (snap.container.running) {
+      wrappers.push(el("div", { class: "banner banner-info" },
+        el("h3", { text: "El servicio está en marcha" }),
+        el("p", { class: "small", text: `${snap.webui} · imagen ${snap.container.image || "desconocida"}` }),
+        el("div", { class: "row", style: "margin-top:10px" },
+          el("a", { class: "btn btn-accent", href: snap.webui, target: "_blank", rel: "noopener", text: "Abrir la WebUI" }),
+          actionButton("Parar", () => post("/api/stop"), "btn-ghost"),
+          actionButton("Reiniciar", () => post("/api/restart"), "btn-ghost"))));
+    }
+
+    if (snap.docker.permission_denied) {
+      wrappers.push(el("div", { class: "banner banner-err" },
+        el("h3", { text: "No tienes permiso para hablar con Docker" }),
+        el("p", { class: "small", text: "Tu usuario tiene que estar en el grupo 'docker', y para que aplique hay que cerrar sesión y volver a entrar. Después, esta app funcionará sin pedirte nada." }),
+        codeBlock("sudo usermod -aG docker $USER")));
+    }
+
+    const requirements = el("section", { class: "stack-lg" },
+      el("div", { class: "stack" },
+        el("p", { class: "eyebrow", text: "Requisitos" }),
+        ...snap.requirements.flatMap(requirementRow)));
+
+    let next;
+    if (blocked) {
+      next = el("div", { class: "card stack" },
+        el("h2", { class: "section", text: "Resuelve primero los requisitos en rojo" }),
+        el("p", { class: "small", text: "Los comandos de arriba son los únicos que necesitan permisos de administrador. Ejecútalos en una terminal y vuelve a comprobar." }),
+        refreshButton());
+    } else if (snap.container.running) {
+      next = el("div", { class: "card stack" },
+        el("h2", { class: "section", text: "Está en marcha" }),
+        el("p", { class: "small", text: "Puedes pararlo para liberar la GPU o reiniciarlo si cambiaste el .env." }),
+        el("div", { class: "row wrap" },
+          actionButton("Parar", () => post("/api/stop"), "btn-ghost"),
+          actionButton("Reiniciar", () => post("/api/restart"), "btn-ghost")));
+    } else {
+      next = el("div", { class: "card stack" },
+        el("h2", { class: "section", text: snap.image.exists ? "Listo para arrancar" : "Listo para instalar" }),
+        el("p", { class: "small", text: snap.image.exists
+          ? "El asistente pregunta qué vas a generar y elige el perfil de memoria y la atención."
+          : "La imagen aún no está construida. El asistente te lleva paso a paso." }),
+        el("div", { class: "row wrap" },
+          el("button", { class: "btn btn-accent", text: snap.image.exists ? "Elegir cómo arrancar" : "Ir a la instalación", onclick: () => go(snap.image.exists ? "launch" : "install") }),
+          refreshButton()));
+    }
+
+    const nextSection = el("section", { class: "stack" },
+      el("p", { class: "eyebrow", text: "Siguiente paso" }), next);
+
+    return el("div", { class: "stack-lg" }, hero, ...wrappers, requirements, nextSection);
+  }
+
+  function requirementRow(req) {
+    if (req.ok) {
+      return [el("div", { class: "row row-top" }, dot("ok"),
+        el("div", { class: "stack", style: "gap:2px;flex:1" },
+          el("h3", { class: "sub", text: req.title }),
+          el("p", { class: "small", text: req.why })),
+        el("span", { class: "pill pill-ok", text: "OK" }))];
+    }
+    const kind = req.level === "blocking" ? "err" : req.level === "degraded" ? "warn" : "info";
+    const label = req.level === "blocking" ? "BLOQUEA" : req.level === "degraded" ? "AVISO" : "INFO";
+    const extra = [];
+    if (req.fix) {
+      // Un `fix` con saltos de línea es una receta de varios comandos: se
+      // muestra como bloque para poder copiarla de una vez.
+      const isCommand = req.fix.includes("\n") || /^(sudo|make|docker|nvidia-smi|python3)\b/.test(req.fix);
+      extra.push(isCommand
+        ? codeBlock(req.fix)
+        : el("p", { class: "small", text: req.fix }));
+    }
+    if (req.docs) {
+      extra.push(el("a", { class: "link small", href: req.docs, target: "_blank", rel: "noopener", text: "Documentación oficial" }));
+    }
+    return [
+      el("div", { class: "row row-top" }, dot(kind),
+        el("div", { class: "stack", style: "gap:2px;flex:1" },
+          el("h3", { class: "sub", text: req.title }),
+          el("p", { class: "small", text: req.why })),
+        el("span", { class: `pill pill-${kind}`, text: label })),
+      el("div", { class: "stack", style: "margin-left:20px;gap:7px" }, ...extra),
+    ];
+  }
+
+  // ---------------------------------------------------------------- vista: arrancar
+
+  function viewLaunch(snap) {
+    const tabs = el("div", { class: "row wrap", style: "gap:6px" });
+    const body = el("div");
+    const nodes = { presets: launchPresets, wizard: launchWizard, advanced: launchAdvanced };
+
+    tabs.replaceChildren(
+      tabButton("Presets", "presets"),
+      tabButton("Asistente", "wizard"),
+      tabButton("Avanzado", "advanced"),
+    );
+
+    const select = (name) => {
+      state.launchTab = name;
+      tabs.querySelectorAll("button").forEach((b) => {
+        if (b.dataset.tab === name) b.setAttribute("aria-pressed", "true");
+        else b.removeAttribute("aria-pressed");
+      });
+      body.replaceChildren(nodes[name](snap));
+    };
+
+    tabs.querySelectorAll("button").forEach((b) =>
+      b.addEventListener("click", () => select(b.dataset.tab)));
+
+    const initial = state.launchTab || "presets";
+    const wrapper = el("div", { class: "stack-lg" }, header("Arrancar", "Tres formas de llegar al mismo sitio, de menos a más control."), tabs, body);
+    // Se pinta después de montar el árbol para que los nodos existan.
+    queueMicrotask(() => select(initial));
+    return wrapper;
+  }
+
+  function tabButton(label, name) {
+    return el("button", { class: "btn btn-ghost btn-sm", "data-tab": name, text: label });
+  }
+
+  function launchPresets(snap) {
+    let selected = snap.catalog.presets[0]?.target;
+    const buttons = snap.catalog.presets.map((preset) => {
+      const button = el("button", { class: "preset", "aria-pressed": preset.target === selected ? "true" : "false" },
+        el("div", { class: "preset-top" },
+          el("span", { class: "preset-title", text: preset.title }),
+          el("span", { class: "spacer" }),
+          el("span", { class: "pill pill-dim", text: preset.target })),
+        el("span", { class: "preset-sub", text: preset.subtitle }),
+        el("p", { class: "small", text: preset.when }),
+        el("p", { class: "mono faint", text: `make ${preset.target}  →  ${Object.entries(preset.defaults).map(([k, v]) => `${k} ${v}`).join("  ·  ")}` }),
+        preset.warning ? el("div", { class: "banner banner-warn" }, el("h3", { text: "Ten en cuenta" }), el("p", { class: "small", text: preset.warning })) : null);
+      button.addEventListener("click", () => {
+        selected = preset.target;
+        buttons.forEach((b) => b.setAttribute("aria-pressed", b === button ? "true" : "false"));
+      });
+      return button;
+    });
+
+    return el("div", { class: "stack" },
+      el("div", { class: "presets" }, ...buttons),
+      actionButton("Arrancar con este preset", () => {
+        post("/api/start", { preset: selected });
+      }, "btn-accent", !snap.ready));
+  }
+
+  function launchWizard(snap) {
+    const presets = snap.catalog.presets;
+    const modelSelect = el("select", {}, ...presets.map((p) => el("option", { value: p.target, text: p.title })));
+    const kindSelect = el("select", {}, el("option", { value: "imagen", text: "Imagen" }), el("option", { value: "video", text: "Vídeo" }));
+    const resInput = el("input", { type: "number", value: "1024", min: "512", max: "2048", step: "64" });
+    const refsToggle = el("input", { type: "checkbox" });
+    const apiToggle = el("input", { type: "checkbox" });
+    const summary = el("div", { class: "card stack" });
+
+    function answer() {
+      const preset = presets.find((p) => p.target === modelSelect.value) || presets[0];
+      const isVideo = kindSelect.value === "video" || preset.target === "wan";
+      const resolution = Number(resInput.value) || 1024;
+      const refs = refsToggle.checked;
+      let attn, reason;
+      if (isVideo) { attn = "ck"; reason = "vídeo: ~32k tokens, la atención domina"; }
+      else if (preset.target === "krea2" && refs) { attn = "ck"; reason = "Krea 2 con referencias: CK rinde (25,6 → 18,6 s a 1280 px)"; }
+      else if (resolution >= 1280) { attn = "ck"; reason = `imagen a ${resolution} px: CK INT8 rinde más`; }
+      else { attn = "flash"; reason = "secuencias cortas: CK no aporta y el offload domina"; }
+      const te = preset.target === "krea2" && refs ? "gpu" : "";
+      return { preset, attn, te, reason };
+    }
+
+    function paint() {
+      const { attn, te, reason } = answer();
+      const vars = {};
+      if (attn !== "flash") vars.ATTN = attn;
+      if (te) vars.TE = te;
+      const command = ["make", modelSelect.value, ...Object.entries(vars).map(([k, v]) => `${k}=${v}`),
+        apiToggle.checked ? "WARMUP=1" : ""].filter(Boolean).join(" ");
+      summary.replaceChildren(
+        el("h2", { class: "section", text: "Lo que se va a lanzar" }),
+        listRow("Atención", `${attn} — ${reason}`),
+        listRow("Memoria", "auto — nvidia-smi decide el perfil"),
+        listRow("Text encoder", te ? `${te} — en GPU por las referencias` : "auto — Forge decide"),
+        listRow("Warmup", apiToggle.checked ? "sí, torch.compile al arrancar" : "no"),
+        el("p", { class: "mono", text: command }));
+    }
+
+    [modelSelect, kindSelect, resInput, refsToggle, apiToggle].forEach((control) =>
+      control.addEventListener("change", paint));
+    paint();
+
+    const field = (label, hint, control) =>
+      el("label", { class: "field" }, el("span", {}, label, hint ? el("span", { class: "hint", text: ` · ${hint}` }) : null), control);
+
+    return el("div", { class: "stack" },
+      el("div", { class: "card stack" },
+        field("Modelo", "el checkpoint que tienes pensado usar", modelSelect),
+        field("Qué generas", "el vídeo usa secuencias mucho más largas", kindSelect),
+        field("Lado mayor (px)", "a partir de 1280 px la atención INT8 rinde más", resInput),
+        el("label", { class: "switch" }, refsToggle, el("span", { class: "track" }),
+          el("span", {}, "Mando imágenes de referencia (Moodboard / Identity Edit)")),
+        el("label", { class: "switch" }, apiToggle, el("span", { class: "track" }),
+          el("span", {}, "Lotes repetidos por API: añadir warmup")),
+        el("p", { class: "small", text: "Las respuestas solo afectan a este arranque; no se guarda nada." })),
+      summary,
+      actionButton("Arrancar con lo recomendado", () => {
+        const { preset, attn, te } = answer();
+        const vars = {};
+        if (attn !== "flash") vars.ATTN = attn;
+        if (te) vars.TE = te;
+        post("/api/start", { preset: preset.target, vars });
+      }, "btn-accent", !snap.ready));
+  }
+
+  const listRow = (key, value) =>
+    el("div", { class: "row" },
+      el("span", { class: "gauge-key", style: "width:110px", text: key }),
+      el("span", { class: "small dim", text: value }));
+
+  function launchAdvanced(snap) {
+    const fields = [];
+    const values = {};
+
+    snap.catalog.axes.forEach((axis) => {
+      const select = el("select", {}, ...axis.options.map((option) =>
+        el("option", {
+          value: option.value,
+          // Se antepone el valor para que el desplegable diga "flash — ..." y no
+          // solo la moraleja: al cerrarlo hay que ver qué está elegido.
+          text: `${option.value} — ${option.label}`,
+          selected: option.value === axis.default ? true : null,
+        })));
+      values[axis.key] = select;
+      fields.push(el("label", { class: "field" },
+        el("span", {}, axis.title, el("span", { class: "hint", text: ` · ${axis.help}` })), select));
+    });
+
+    const flagControls = {};
+    const groups = {};
+    snap.catalog.flags.forEach((flag) => {
+      (groups[flag.group] = groups[flag.group] || []).push(flag);
+    });
+
+    const flagSections = Object.entries(groups).map(([group, flags]) =>
+      el("div", { class: "card stack" },
+        el("h2", { class: "section", text: group }),
+        ...flags.map((flag) => {
+          let control;
+          if (flag.kind === "switch") {
+            control = el("input", { type: "checkbox", checked: flag.default_on ? true : null });
+            flagControls[flag.flag] = control;
+            return el("div", { class: "stack", style: "gap:2px" },
+              el("label", { class: "switch" }, control, el("span", { class: "track" }),
+                el("span", { class: "sub", text: flag.title })),
+              el("p", { class: "small", style: "margin-left:48px", text: flag.help }));
+          }
+          if (flag.kind === "choice") {
+            control = el("select", {}, ...flag.choices.map((choice) => el("option", { value: choice, text: choice })));
+          } else {
+            control = el("input", { type: "text", placeholder: flag.value_help || "" });
+          }
+          flagControls[flag.flag] = control;
+          return el("label", { class: "field" }, el("span", {}, flag.title), control,
+            el("span", { class: "small dim", text: flag.help }));
+        })));
+
+    const extra = el("input", { type: "text", class: "mono", placeholder: "--reserve-vram 2 --mmap-torch-files" });
+    extra.value = (snap.env.values.EXTRA_ARGS || "").trim();
+
+    function compose() {
+      const tokens = extra.value.trim() ? extra.value.trim().split(/\s+/) : [];
+      const add = (flag) => { if (!tokens.includes(flag)) tokens.push(flag); };
+      Object.entries(flagControls).forEach(([flag, control]) => {
+        if (control.type === "checkbox") {
+          if (control.checked && !flag.includes("listen") && !flag.includes("api") && !flag.includes("pin") && !flag.includes("mmap") && flag !== "--cuda-malloc" && flag !== "--cuda-stream") add(flag);
+        } else if (control.tagName === "SELECT") {
+          add(flag); add(control.value);
+        } else if (control.value.trim()) {
+          add(flag); add(control.value.trim());
+        }
+      });
+      // Los perfiles son excluyentes: solo el último marcado tiene sentido.
+      return tokens;
+    }
+
+    return el("div", { class: "stack" },
+      el("div", { class: "card stack" },
+        el("h2", { class: "section", text: "Ejes del arranque" }),
+        el("p", { class: "small", text: "Los mismos valores que aceptan los presets. 'auto' deja que el Makefile decida." }),
+        ...fields),
+      ...flagSections,
+      el("div", { class: "card stack" },
+        el("h2", { class: "section", text: "Argumentos libres" }),
+        el("p", { class: "small", text: "Se añaden tal cual. Útil para flags que no estén en la lista; no se valida lo que escribas." }),
+        extra),
+      el("div", { class: "banner banner-info" },
+        el("h3", { text: "Se guarda en .env" }),
+        el("p", { class: "small", text: "El Makefile recarga ese fichero en cada orden y pisa lo que se pase por línea de comandos; por eso el modo avanzado escribe ahí." })),
+      el("div", { class: "row wrap" },
+        actionButton("Guardar en .env", async () => {
+          await post("/api/env", { changes: { EXTRA_ARGS: compose().join(" ") } });
+        }, "btn-ghost"),
+        actionButton("Guardar y arrancar", async () => {
+          await post("/api/env", { changes: { EXTRA_ARGS: compose().join(" ") } });
+          const vars = {};
+          Object.entries(values).forEach(([key, select]) => {
+            if (select.value && select.value !== "auto" && select.value !== "on") vars[key] = select.value;
+          });
+          await post("/api/start", { vars });
+        }, "btn-accent", !snap.ready)));
+  }
+
+  // ---------------------------------------------------------------- vista: instalar
+
+  function viewInstall(snap) {
+    const step = state.installStep ?? 0;
+    const titles = [
+      ["Requisitos del sistema", "Lo que hace falta para que Docker pueda usar la GPU."],
+      ["Dónde se guardan los datos", "Rutas y permisos. Se escriben en el fichero .env."],
+      ["Dónde van los modelos", "El proyecto no descarga pesos. Aquí está dónde dejarlos."],
+      ["Construir la imagen", "El contenedor con Forge Neo y las extensiones."],
+      ["Arrancar", "Último paso: levantar el servicio."],
+    ];
+
+    const progress = el("div", { class: "steps" },
+      ...Array.from({ length: 5 }, (_, i) => el("div", { class: `step ${i <= step ? "done" : ""}` })));
+
+    const renderers = [installRequirements, installPaths, installModels, installImage, installLaunch];
+    const body = el("div", { class: "stack" }, ...renderers[step](snap));
+
+    const back = el("button", { class: "btn btn-ghost", text: "Atrás", disabled: step === 0 ? true : null,
+      onclick: () => { state.installStep = Math.max(0, step - 1); state.forceRender = true; renderViewContent(state.snap); } });
+    // El paso de requisitos no deja avanzar mientras haya algo que bloquea: de
+    // nada sirve elegir rutas si el contenedor no podrá usar la GPU.
+    const blockedHere = step === 0 && (snap.blockers || []).length > 0;
+    const next = el("button", { class: "btn btn-accent", text: step === 4 ? "Terminar" : "Continuar",
+      disabled: blockedHere ? true : null,
+      onclick: () => {
+        if (step === 1) savePaths();
+        if (step === 4) { state.installStep = 0; go("launch"); return; }
+        state.installStep = step + 1;
+        state.forceRender = true; renderViewContent(state.snap);
+      } });
+
+    return el("div", { class: "stack-lg" },
+      el("div", { class: "stack" },
+        el("p", { class: "eyebrow", text: `Paso ${step + 1} de 5 · ${["Requisitos", "Rutas", "Modelos", "Imagen", "Arrancar"][step]}` }),
+        el("h1", { class: "hero", text: titles[step][0] }),
+        el("p", { text: titles[step][1] }),
+        progress),
+      body,
+      el("div", { class: "row" }, back, el("span", { class: "spacer" }), next));
+  }
+
+  function installRequirements(snap) {
+    const blocked = snap.blockers.length > 0;
+    return [
+      el("p", { class: "small", text: "La app comprueba los requisitos pero no instala nada del sistema: los comandos que aparecen aquí los ejecutas tú. Es la única parte que pide permisos de administrador." }),
+      ...snap.requirements.flatMap(requirementRow),
+      blocked
+        ? el("div", { class: "banner banner-err" }, el("h3", { text: "Todavía no puedes continuar" }),
+            el("p", { class: "small", text: "Resuelve lo marcado como BLOQUEA y vuelve a comprobar." }), refreshButton())
+        : el("div", { class: "banner banner-info" }, el("h3", { text: "Lo imprescindible está en su sitio" }),
+            el("p", { class: "small", text: "Los avisos amarillos no impiden arrancar, pero conviene leerlos." })),
+    ];
+  }
+
+  function installPaths(snap) {
+    const values = snap.env.values;
+    state.pathFields = {
+      DATA_PATH: inputText(values.DATA_PATH || "/workspace/forge-data"),
+      EXTENSIONS_PATH: inputText(values.EXTENSIONS_PATH || ((values.DATA_PATH || "/workspace/forge-data") + "/extensions")),
+      PUID: inputText(values.PUID || "1000"),
+      PGID: inputText(values.PGID || "1000"),
+    };
+    const field = (key, title, hint) =>
+      el("label", { class: "field" }, el("span", {}, title, el("span", { class: "hint", text: ` · ${hint}` })), state.pathFields[key]);
+
+    return [
+      el("p", { class: "small", text: "Se guardan en el .env del repo. El resto de la app y el Makefile las usarán tal cual." }),
+      el("div", { class: "card stack" }, field("DATA_PATH", "Carpeta de datos", "modelos, salidas y configuración"),
+        field("EXTENSIONS_PATH", "Carpeta de extensiones", "si no existe se crea dentro de los datos")),
+      el("div", { class: "card stack" },
+        el("h2", { class: "section", text: "Usuario del contenedor" }),
+        el("p", { class: "small", text: "Si no coinciden con los tuyos, las imágenes de salida quedarán a nombre de root y no podrás borrarlas desde el escritorio." }),
+        field("PUID", "UID", "tu identificador de usuario"), field("PGID", "GID", "tu identificador de grupo")),
+      el("div", { class: "row" }, actionButton("Guardar ahora", savePaths, "btn-ghost")),
+    ];
+  }
+
+  async function savePaths() {
+    if (!state.pathFields) return;
+    const changes = {};
+    Object.entries(state.pathFields).forEach(([key, input]) => { changes[key] = input.value.trim(); });
+    await post("/api/env", { changes });
+  }
+
+  function installModels(snap) {
+    return [
+      el("p", { class: "small", text: "Los modelos no van dentro de la imagen: son demasiado grandes y cada uno tiene su licencia. Descárgalos con el navegador y déjalos en la carpeta indicada. La app solo comprueba que haya algo; no descarga nada." }),
+      el("div", { class: "card" }, ...snap.models.map((model) =>
+        el("div", { class: "model-row" },
+          dot(model.count ? "ok" : "idle"),
+          el("div", { class: "stack", style: "gap:2px" },
+            el("h3", { class: "sub", text: model.title }),
+            el("p", { class: "small", text: model.what }),
+            el("p", { class: "path", text: model.path }),
+            el("p", { class: "small faint", text: model.how })),
+          el("div", { class: "row" },
+            el("span", { class: `pill ${model.count ? "pill-ok" : "pill-dim"}`, text: model.count ? `${model.count} ficheros` : "vacía" }),
+            el("button", { class: "btn btn-ghost btn-sm", text: "Abrir", onclick: () => post("/api/open", { path: model.path }) }))))),
+      el("div", { class: "banner banner-info" }, el("h3", { text: "¿Los tienes en otro sitio?" }),
+        el("p", { class: "small", text: "Puedes apuntar la carpeta de datos a donde ya estén, o dejar un enlace simbólico dentro." })),
+    ];
+  }
+
+  function installImage(snap) {
+    const buildButtons = !snap.image.exists
+      ? [el("div", { class: "row wrap" }, actionButton("Construir ahora", () => post("/api/build", { variant: "latest" }), "btn-accent"))]
+      : [el("div", { class: "banner banner-info" }, el("h3", { text: `La imagen ya existe (${snap.image.size || "tamaño desconocido"})` }),
+          el("p", { class: "small", text: "Puedes continuar sin reconstruirla." }))];
+
+    return [
+      el("p", { class: "small", text: "La primera construcción descarga varios GB y tarda 20-30 minutos; las siguientes aprovechan la caché." }),
+      el("div", { class: "card stack" }, el("h2", { class: "section", text: "Imagen base" }),
+        el("p", { class: "small", text: "La estándar sirve para casi todo." }), ...buildButtons),
+      el("div", { class: "card stack" }, el("h2", { class: "section", text: "Otras variantes" }),
+        el("p", { class: "small", text: "CUDA 12 si tu driver no llega a CUDA 13. La slim ocupa menos y pierde ReActor." }),
+        el("div", { class: "row wrap" },
+          actionButton("Variante CUDA 12", () => post("/api/build", { variant: "cuda12" }), "btn-ghost"),
+          actionButton("Variante slim", () => post("/api/build", { variant: "slim" }), "btn-ghost"),
+          actionButton("Reconstruir sin caché", () => post("/api/build", { variant: "latest", no_cache: true }), "btn-ghost"))),
+      el("div", { class: "card stack" }, el("h2", { class: "section", text: "Preparar carpetas y extensiones" }),
+        el("p", { class: "small", text: "Crea el árbol de datos y copia a extensions/ las que trae el repo, solo si faltan." }),
+        actionButton("Preparar el árbol", () => post("/api/prepare"), "btn-ghost")),
+    ];
+  }
+
+  function installLaunch(snap) {
+    if (!snap.docker.daemon || !snap.image.exists) {
+      return [el("div", { class: "banner banner-warn" }, el("h3", { text: "Aún no se puede arrancar" }),
+        el("p", { class: "small", text: "Falta la imagen o Docker no responde. Vuelve a los pasos anteriores." }))];
+    }
+    return [
+      el("div", { class: "card stack" }, el("h2", { class: "section", text: "Arrancar con el perfil automático" }),
+        el("p", { class: "small", text: "Es el mismo arranque que 'make up': usa el EXTRA_ARGS del .env." }),
+        actionButton("Arrancar ahora", () => post("/api/start", {}), "btn-accent")),
+      el("div", { class: "banner banner-info" }, el("h3", { text: "Después del primer arranque" }),
+        el("p", { class: "small", text: "La WebUI tarda un par de minutos en cargar los modelos. Si :7860 responde en blanco, espera." })),
+    ];
+  }
+
+  // ---------------------------------------------------------------- vista: desinstalar
+
+  function viewUninstall(snap) {
+    const checks = {};
+    state.removeChecks = checks;
+    const confirm = el("input", { type: "text", class: "mono", placeholder: "Escribe la ruta exacta para habilitar el borrado" });
+
+    const level = (key, title, reversible, enabled, description, consequence) => {
+      const toggle = el("input", { type: "checkbox", disabled: enabled ? null : true });
+      checks[key] = toggle;
+      return el("div", { class: "card stack" },
+        el("div", { class: "row row-top" },
+          el("div", { class: "stack", style: "gap:2px;flex:1" },
+            el("h3", { class: "sub", text: title }), el("p", { class: "small", text: description })),
+          el("span", { class: `pill ${reversible ? "pill-ok" : "pill-err"}`, text: reversible ? "reversible" : "permanente" }),
+          el("label", { class: "switch" }, toggle, el("span", { class: "track" }))),
+        el("p", { class: "small faint", text: `Si lo haces: ${consequence}` }),
+        !enabled ? el("p", { class: "small faint", text: "Ahora mismo no hay nada que borrar aquí." }) : null);
+    };
+
+    const dataSwitch = el("input", { type: "checkbox", disabled: true });
+    checks.data = dataSwitch;
+    confirm.addEventListener("input", () => {
+      const matches = confirm.value.trim() === snap.paths.data;
+      dataSwitch.disabled = !matches;
+      if (!matches) dataSwitch.checked = false;
+    });
+
+    return el("div", { class: "stack-lg" },
+      header("Desinstalar", "Marca lo que quieres quitar. Nada está seleccionado y los dos primeros niveles son reversibles."),
+      level("container", "Contenedor", true, snap.container.exists,
+        "Para el servicio y elimina el contenedor. Es lo mismo que 'make down'. La imagen y los datos se quedan.",
+        "se vuelve a crear la próxima vez que arranques."),
+      level("image", "Imagen", true, snap.image.exists,
+        `Elimina forge-neo:latest de Docker (${snap.image.size || "tamaño desconocido"}).`,
+        "reconstruirla tarda 20-30 minutos, pero no pierdes nada."),
+      level("extensions", "Extensiones sembradas", false, snap.seeded_extensions.length > 0,
+        `Borra las que copió este repo: ${snap.seeded_extensions.join(", ") || "ninguna"}. Las instaladas desde Forge no se tocan.`,
+        "se vuelven a copiar al preparar el árbol de datos; si modificaste alguna, perderás cambios."),
+      el("div", { class: "card stack" },
+        el("div", { class: "banner banner-err" }, el("h3", { text: "Árbol de datos: irreversible" }),
+          el("p", { class: "small", text: `Modelos, salidas, configuración y extensiones. Unos ${snap.data_size || "tamaño desconocido"}. Los pesos habrá que descargarlos otra vez.` })),
+        el("p", { class: "path", text: snap.paths.data }),
+        el("div", { class: "row row-top" },
+          el("div", { class: "stack", style: "gap:2px;flex:1" },
+            el("h3", { class: "sub", text: "Eliminar todos los datos" }),
+            el("p", { class: "small", text: "Sin vuelta atrás. Escribir la ruta es la confirmación." })),
+          el("label", { class: "switch" }, dataSwitch, el("span", { class: "track" }))),
+        confirm),
+      el("div", { class: "row" },
+        el("button", { class: "btn btn-danger", text: "Ejecutar lo marcado", onclick: () => executeRemoval(confirm) }),
+        el("span", { class: "spacer" }),
+        el("span", { class: "small faint", id: "remove-summary" })));
+  }
+
+  async function executeRemoval(confirmInput) {
+    const marked = Object.entries(state.removeChecks || {}).filter(([, input]) => input.checked).map(([key]) => key);
+    if (!marked.length) { toast("No has marcado nada"); return; }
+    // Un solo nivel por vez: cada uno cambia el estado del que dependen los demás.
+    const target = marked[0];
+    if (target === "data") {
+      const snap = state.snap;
+      if (!window.confirm(`Se va a borrar ${snap.paths.data} COMPLETO (modelos, salidas, configuración).\n\n¿Seguro?`)) return;
+      await post("/api/remove", { target, confirm: confirmInput.value.trim() });
+      return;
+    }
+    await post("/api/remove", { target });
+  }
+
+  // ---------------------------------------------------------------- piezas comunes
+
+  const header = (title, subtitle) =>
+    el("div", { class: "stack" }, el("h1", { class: "hero", text: title }), subtitle ? el("p", { text: subtitle }) : null);
+
+  const inputText = (value, extra = {}) => el("input", { type: "text", value, ...extra });
+
+  const refreshButton = () =>
+    el("button", { class: "btn btn-ghost", text: "Volver a comprobar", onclick: () => poll() });
+
+  function actionButton(label, handler, cls = "btn-ghost", disabled = false) {
+    return el("button", { class: `btn ${cls}`, text: label, disabled: disabled ? true : null, onclick: handler });
+  }
+
+  async function post(path, body = {}) {
+    try {
+      const data = await api(path, { method: "POST", body });
+      if (data.task) watchTask(data.task);
+      if (data.summary) toast(data.summary, data.ok ? "ok" : "err");
+      if (data.ok && !data.task) poll();
+      return data;
+    } catch (err) {
+      toast(err.message, "err");
+      return null;
+    }
+  }
+
+  // ---------------------------------------------------------------- consola
+
+  function watchTask(task) {
+    state.task = task;
+    state.lines = 0;
+    state.cancelled = false;
+    $("#console").replaceChildren();
+    $("#console-title").textContent = task.title || "Consola";
+    $("#console-state").textContent = "en marcha";
+    $("#console-state").className = "pill pill-warn";
+    $("#btn-cancel").hidden = false;
+    setConsoleCollapsed(false);
+    pump();
+  }
+
+  function setConsoleCollapsed(collapsed) {
+    $("#console-wrap").classList.toggle("collapsed", collapsed);
+    $("#btn-toggle").textContent = collapsed ? "Mostrar" : "Ocultar";
+  }
+
+  async function pump() {
+    try {
+      const data = await api(`/api/logs?since=${state.lines}`);
+      appendLines(data.lines || []);
+      state.lines = data.sent ?? state.lines + (data.lines || []).length;
+      if (data.done) {
+        finishTask(data);
+        return;
+      }
+    } catch { /* el servidor puede estar cerrando: se reintenta */ }
+    setTimeout(pump, 400);
+  }
+
+  function appendLines(lines) {
+    const box = $("#console");
+    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+    const frag = document.createDocumentFragment();
+    lines.forEach((line) => {
+      const span = el("span", { class: line.stream === "stderr" ? "l-err" : null });
+      span.textContent = line.text + "\n";
+      frag.append(span);
+    });
+    box.append(frag);
+    if (nearBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  function finishTask(data) {
+    const cancelled = data.cancelled;
+    const ok = !cancelled && data.returncode === 0;
+    $("#console-state").textContent = cancelled ? "cancelado" : ok ? "listo" : `error ${data.returncode}`;
+    $("#console-state").className = `pill ${cancelled ? "pill-dim" : ok ? "pill-ok" : "pill-err"}`;
+    $("#btn-cancel").hidden = true;
+    const box = $("#console");
+    box.append(el("span", { class: cancelled ? "l-dim" : ok ? "l-ok" : "l-err", text: cancelled ? "\nCancelado.\n" : ok ? "\nListo.\n" : `\nTerminó con errores (${data.returncode}).\n` }));
+    box.scrollTop = box.scrollHeight;
+    if (!cancelled) toast(ok ? "Terminado" : `Terminó con errores (${data.returncode})`, ok ? "ok" : "err");
+    state.task = null;
+    poll();
+  }
+
+  function updateTaskUi(snap) {
+    if (snap.busy && !state.task) {
+      $("#console-state").textContent = "en marcha";
+      $("#console-state").className = "pill pill-warn";
+      $("#btn-cancel").hidden = false;
+    }
+    document.querySelectorAll(".btn-accent").forEach((button) => {
+      if (snap.busy) button.disabled = true;
+    });
+  }
+
+  // ---------------------------------------------------------------- arranque
+
+  document.querySelectorAll(".nav-item").forEach((button) =>
+    button.addEventListener("click", () => go(button.dataset.view)));
+
+  $("#btn-cancel").addEventListener("click", async () => {
+    state.cancelled = true;
+    await post("/api/cancel");
+  });
+
+  $("#btn-toggle").addEventListener("click", () => {
+    setConsoleCollapsed(!$("#console-wrap").classList.contains("collapsed"));
+  });
+
+  $("#btn-quit").addEventListener("click", async () => {
+    if (!window.confirm("¿Cerrar la GUI? El contenedor seguirá como esté.")) return;
+    await post("/api/quit");
+    document.body.innerHTML = '<p style="padding:40px;color:#9AA3AF">GUI cerrada. Puedes cerrar esta pestaña.</p>';
+  });
+
+  poll();
+  setInterval(() => { if (!state.task) poll(); }, 2500);
+})();

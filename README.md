@@ -140,6 +140,27 @@ conserva la config del contenedor en marcha y no relee el `.env`).
 
 Dynamic prompts + estilos: ver [`extensions/README.md`](extensions/README.md).
 
+## Interfaz gráfica
+
+```bash
+./start-gui.sh
+```
+
+Abre una GUI local en el navegador para instalar, arrancar, parar y desinstalar sin escribir órdenes.
+**No añade ningún requisito**: se sirve con la biblioteca estándar de `python3`, que el proyecto ya
+necesita para `make up-interactive` y los tests. No hay venv, ni `pip`, ni paquetes del sistema.
+
+- Si falta algo (driver, toolkit, grupo `docker`), lo muestra con el comando exacto para arreglarlo.
+  La GUI no pide contraseña ni ejecuta `sudo`: lo que necesita permisos lo copias tú.
+- Escucha solo en `127.0.0.1` y exige un testigo de sesión en cada escritura, así que no queda
+  expuesta a la red ni a otras pestañas del navegador.
+- Arrancar tiene tres niveles: presets del `Makefile`, un asistente que traduce "qué vas a generar"
+  a ejes `ATTN`/`VRAM`/`TE`/`STREAM`, y modo avanzado con todas las flags.
+- Desinstalar va por niveles (contenedor → imagen → extensiones sembradas → datos); el borrado de
+  datos exige escribir la ruta exacta y no se puede deshacer.
+
+Tests: `make test-gui` (núcleo + servidor, sin interfaz ni Docker).
+
 ## Publicar / RunPod
 
 ```bash
