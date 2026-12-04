@@ -234,8 +234,9 @@ test-gui-core:
 
 # Tests del servidor de la GUI: API, validación y defensas.
 # Solo necesitan python3: no hay interfaz gráfica ni paquetes que instalar.
+# Incluye el seguimiento del log del contenedor (tests.test_gui_logs).
 test-gui:
-	python3 -m unittest tests.test_gui_core tests.test_gui_server -v
+	python3 -m unittest tests.test_gui_core tests.test_gui_server tests.test_gui_logs -v
 
 build:
 	$(COMPOSE) build

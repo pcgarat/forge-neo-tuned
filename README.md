@@ -67,6 +67,11 @@ Con `--skip-install`, cada extensión no puede instalar lo suyo; se hornea a pro
 - Layout único `forge-data/` local ↔ RunPod
 - Variantes `:cuda12`, `:slim` y `:sage` (backend SageAttention opt-in) para hosts/RunPod restrictivos
 
+### GUI (interfaz local)
+
+- Consola del panel derecho: muestra la salida del comando en marcha y, cuando no hay tarea, el log del contenedor en vivo (`docker logs --follow`, `/api/container-logs`). Al arrancar, la salida del `make` se encadena con la de Forge.
+- Cambiar de contenedor (recrear) reinicia el seguimiento; pararlo lo suelta y la consola queda en «detenido» sin borrar lo ya leído.
+
 ## Requisitos
 
 | Requisito | Detalle |

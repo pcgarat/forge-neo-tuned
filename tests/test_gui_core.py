@@ -514,6 +514,19 @@ class TestEstado(unittest.TestCase):
 
 
 class TestServicio(unittest.TestCase):
+    def test_el_servicio_arranca_con_su_estado_interno(self):
+        """Regresión: un método o propiedad mal colocado partió el constructor."""
+        from gui.server.service import Service
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        service = Service(Path(tmp.name))
+        # La caché del estado es lo que faltaba cuando el constructor quedó
+        # partido por una propiedad intercalada: `snapshot()` reventaba.
+        self.assertIsNone(service._last_snapshot)
+        self.assertIsNotNone(service.snapshot())
+        self.assertIsNone(service.log_key)
+
     def test_el_cursor_de_logs_sobrevive_al_recorte(self):
         from gui.core.commands import Command
         from gui.server.service import MAX_LINES, Task

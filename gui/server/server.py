@@ -110,6 +110,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(self._state_payload())
         elif url.path == "/api/logs":
             self._json(self._logs_payload(parse_qs(url.query)))
+        elif url.path == "/api/container-logs":
+            self._json(self._container_logs_payload(parse_qs(url.query)))
         else:
             self._error(404, "no existe")
 
@@ -181,6 +183,7 @@ class Handler(BaseHTTPRequestHandler):
     def _state_payload(self) -> dict:
         svc = self.service
         snap = svc.snapshot()
+        svc.sync_logs(snap.container)
         reqs = requirements.evaluate(snap)
         task = svc.task
 
@@ -342,6 +345,28 @@ class Handler(BaseHTTPRequestHandler):
             "returncode": task.returncode,
             "cancelled": task.cancelled,
         }
+
+    def _container_logs_payload(self, query: dict) -> dict:
+        """Log de Forge en vivo, con su propio cursor.
+
+        Independiente de `/api/logs`: aquel sigue la tarea que lanzó la GUI y
+        muere cuando `make up` termina; este sigue el contenedor ya en marcha.
+
+        Se devuelve la `key` del contenedor seguido (su `StartedAt`): el cliente
+        la guarda y, mientras no cambie, sigue con su cursor. Si cambió, su
+        cursor no vale para el buffer nuevo y se le devuelve desde el principio,
+        que es justo el arranque que interesa ver tras un reinicio.
+        """
+        follower = self.service.logs
+        key = self.service.log_key or ""
+        try:
+            since = max(0, int((query.get("since") or ["0"])[0]))
+        except ValueError:
+            since = 0
+        if (query.get("key") or [key])[0] != key:
+            since = 0
+        lines, sent = follower.buffer.view_since(since)
+        return {"lines": lines, "sent": sent, "following": follower.running, "key": key}
 
     # --- escrituras --------------------------------------------------------
 

@@ -20,6 +20,8 @@ from ..core import state
 from ..core.commands import Command, Repo
 from ..core.downloads import Downloader
 from ..core.env_file import EnvFile
+from ..core.line_buffer import LineBuffer
+from ..core.log_follower import LogFollower
 from ..core.runner import Runner
 
 
@@ -31,8 +33,7 @@ class Task:
     command: Command
     title: str
     started_at: float
-    lines: list[dict] = field(default_factory=list)
-    dropped: int = 0
+    buffer: LineBuffer = field(default_factory=LineBuffer)
     finished_at: float | None = None
     returncode: int | None = None
     cancelled: bool = False
@@ -47,27 +48,24 @@ class Task:
     def ok(self) -> bool:
         return self.returncode == 0 and not self.cancelled
 
+    @property
+    def lines(self) -> list[dict]:
+        return self.buffer.lines
+
     def append(self, stream: str, text: str) -> None:
-        self.lines.append({"stream": stream, "text": text})
+        self.buffer.append(stream, text)
 
     def trim(self, limit: int) -> None:
-        """Recorta por delante y recuerda cuántas líneas se perdieron.
-
-        El cliente pide `since` como índice absoluto. Si se borra el principio
-        sin contarlo, un cliente que ya iba al día se queda mudo: su cursor
-        cae más allá del buffer recortado.
-        """
-        overflow = len(self.lines) - limit
-        if overflow > 0:
-            del self.lines[:overflow]
-            self.dropped += overflow
+        self.buffer.trim(limit)
 
     def view_since(self, since: int) -> tuple[list[dict], int]:
-        start = max(0, since - self.dropped)
-        return self.lines[start:], self.dropped + len(self.lines)
+        return self.buffer.view_since(since)
 
 
 MAX_LINES = 6000
+# Si el seguidor murió con el contenedor en marcha (docker reiniciado), cuánto
+# esperar antes de reengancharlo, para no lanzar un proceso en cada sondeo.
+LOG_RETRY_S = 15
 
 
 class Service:
@@ -77,10 +75,21 @@ class Service:
         self.token = secrets.token_urlsafe(24)
         self._runner = Runner()
         self.downloads = Downloader()
+        # Log del contenedor en vivo: `make up` termina en cuanto levanta el
+        # servicio, así que el runner de tareas no puede enseñar lo que Forge
+        # escupe después. Se engancha aparte y solo si hay contenedor arriba.
+        self.logs = LogFollower(limit=MAX_LINES)
         self._lock = threading.Lock()
         self._task: Task | None = None
+        self._log_key: str | None = None
+        self._log_started_at = 0.0
         self._last_snapshot: state.Snapshot | None = None
         self._last_snapshot_at = 0.0
+
+    @property
+    def log_key(self) -> str | None:
+        """Qué contenedor está siguiendo el log (su `StartedAt`)."""
+        return self._log_key
 
     # --- estado ------------------------------------------------------------
 
@@ -155,6 +164,37 @@ class Service:
     def _on_line(self, task: Task, line) -> None:
         task.append(line.stream, line.text)
         task.trim(MAX_LINES)
+
+    def sync_logs(self, container) -> None:
+        """Engancha el log del contenedor cuando hay uno en marcha.
+
+        Se llama desde cada lectura de estado, así que el seguimiento aparece
+        solo: al abrir la GUI con el servicio arriba y al recrearlo. La clave es
+        `StartedAt`: si el contenedor se recreó, el buffer viejo ya no describe
+        a este, así que se empieza de cero.
+
+        Un `docker logs --follow` no termina mientras el contenedor viva, así
+        que con la misma clave no hay nada que rehacer: si arrancarlo falla
+        (docker sin responder), la clave no se guarda y se reintenta en el
+        siguiente sondeo.
+        """
+        if not container.running:
+            if self._log_key is not None:
+                self.logs.stop()
+                self._log_key = None
+            return
+        key = container.started_at or "running"
+        if key == self._log_key:
+            if self.logs.running:
+                return
+            # Mismo contenedor pero el seguidor murió (docker reiniciado, por
+            # ejemplo). Se reengancha, con un margen para no martillear si el
+            # fallo se repite en cada sondeo.
+            if time.monotonic() - self._log_started_at < LOG_RETRY_S:
+                return
+        if self.logs.start(self.repo.root):
+            self._log_key = key
+            self._log_started_at = time.monotonic()
 
     def _on_done(self, task: Task, result) -> None:
         follow: Command | None = None

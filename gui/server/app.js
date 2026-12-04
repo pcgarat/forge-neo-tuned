@@ -6,7 +6,10 @@
   "use strict";
 
   const TOKEN = document.documentElement.dataset.token;
-  const state = { view: "status", snap: null, task: null, lines: 0, cancelled: false };
+  const state = {
+    view: "status", snap: null, task: null, lines: 0, logLines: 0, logKey: "",
+    cancelled: false, mode: "idle",
+  };
   const $ = (sel, root = document) => root.querySelector(sel);
 
   // ---------------------------------------------------------------- utilidades
@@ -73,9 +76,25 @@
       renderViewContent(data);
       updateDownloadBars(data);
       updateTaskUi(data);
+      updateConsoleMode(data);
     } catch (err) {
       console.warn(err);
     }
+  }
+
+  // La consola enseña una cosa a la vez: lo que está haciendo la GUI o, cuando
+  // ya no hay nada en marcha, el log del servicio. Al terminar una tarea no se
+  // cambia de fuente en el acto: se deja leer el final y el siguiente sondeo lo
+  // pasa al log si el contenedor está arriba.
+  function updateConsoleMode(snap) {
+    if (state.task) return;
+    if (!snap.container.running) {
+      stopLogs();
+      return;
+    }
+    // Si la consola viene de una tarea, su salida se queda y el log se
+    // encadena debajo: al arrancar se ve el make y lo que dice Forge después.
+    if (state.mode !== "logs") watchLogs({ chain: $("#console").childElementCount > 0 });
   }
 
   // Reconstruir la vista en cada refresco borraría lo que el usuario está
@@ -1097,17 +1116,51 @@
 
   function watchTask(task) {
     state.task = task;
+    state.mode = "task";
     state.lines = 0;
     state.cancelled = false;
     state.pumpGen = (state.pumpGen || 0) + 1;
     $("#console").replaceChildren();
     $("#console-follow").checked = storedFollow();
     $("#console-title").textContent = task.title || "Consola";
-    $("#console-state").textContent = "en marcha";
-    $("#console-state").className = "pill pill-warn";
+    setConsolePill("en marcha", "warn");
     $("#btn-cancel").hidden = false;
     setConsoleCollapsed(false);
     pump(state.pumpGen);
+  }
+
+  // Log de Forge en vivo. Es otra fuente distinta a la tarea: `make up` termina
+  // en cuanto el contenedor levanta, pero Forge sigue escupiendo líneas después.
+  // `chain` encadena el log donde acabó la salida de la tarea (al arrancar se ve
+  // el make y luego lo que dice Forge); si el contenedor es otro, el servidor
+  // devuelve el cursor a cero porque su arranque es justo lo que hay que ver.
+  function watchLogs({ chain = false } = {}) {
+    state.mode = "logs";
+    state.pumpGen = (state.pumpGen || 0) + 1;
+    if (!chain) {
+      $("#console").replaceChildren();
+      setConsoleCollapsed(false);
+      state.logLines = 0;
+      state.logKey = "";
+    }
+    $("#console-follow").checked = storedFollow();
+    $("#console-title").textContent = "Log de Forge Neo";
+    setConsolePill("en vivo", "ok");
+    $("#btn-cancel").hidden = true;
+    pumpLogs(state.pumpGen);
+  }
+
+  function stopLogs() {
+    if (state.mode !== "logs") return;
+    state.mode = "idle";
+    state.pumpGen = (state.pumpGen || 0) + 1;
+    setConsolePill("detenido", "dim");
+  }
+
+  function setConsolePill(text, kind) {
+    const pill = $("#console-state");
+    pill.textContent = text;
+    pill.className = `pill pill-${kind}`;
   }
 
   function setConsoleCollapsed(collapsed) {
@@ -1130,6 +1183,24 @@
     setTimeout(() => pump(gen), 400);
   }
 
+  // Sin final: el contenedor sigue escupiendo. Si el seguidor del servidor se
+  // cae (contenedor parado), se avisa pero no se borra lo ya leído.
+  async function pumpLogs(gen) {
+    if (gen !== state.pumpGen) return;
+    try {
+      const key = encodeURIComponent(state.logKey || "");
+      const data = await api(`/api/container-logs?since=${state.logLines || 0}&key=${key}`);
+      if (gen !== state.pumpGen) return;
+      appendLines(data.lines || []);
+      state.logKey = data.key;
+      state.logLines = data.sent ?? state.logLines + (data.lines || []).length;
+      // El seguidor puede caer y volver al recrear el contenedor: el indicador
+      // sigue su estado en cada vuelta, no solo cuando se cae.
+      setConsolePill(data.following ? "en vivo" : "sin contenedor", data.following ? "ok" : "dim");
+    } catch { /* el servidor puede estar cerrando: se reintenta */ }
+    setTimeout(() => pumpLogs(gen), 700);
+  }
+
   function appendLines(lines) {
     if (!lines.length) return;
     const box = $("#console");
@@ -1147,8 +1218,8 @@
   function finishTask(data) {
     const cancelled = data.cancelled;
     const ok = !cancelled && data.returncode === 0;
-    $("#console-state").textContent = cancelled ? "cancelado" : ok ? "listo" : `error ${data.returncode}`;
-    $("#console-state").className = `pill ${cancelled ? "pill-dim" : ok ? "pill-ok" : "pill-err"}`;
+    setConsolePill(cancelled ? "cancelado" : ok ? "listo" : `error ${data.returncode}`,
+      cancelled ? "dim" : ok ? "ok" : "err");
     $("#btn-cancel").hidden = true;
     const box = $("#console");
     const note = el("span", { class: cancelled ? "l-dim" : ok ? "l-ok" : "l-err", text: cancelled ? "\nCancelado.\n" : ok ? "\nListo.\n" : `\nTerminó con errores (${data.returncode}).\n` });
@@ -1157,14 +1228,24 @@
     if (follow) box.scrollTop = box.scrollHeight;
     if (!cancelled) toast(ok ? "Terminado" : `Terminó con errores (${data.returncode})`, ok ? "ok" : "err");
     state.task = null;
+    // La tarea acaba de terminar: se deja su salida en pantalla y el sondeo
+    // siguiente encadena el log del contenedor debajo, si está arriba.
+    state.mode = "task";
     poll();
   }
 
   function updateTaskUi(snap) {
-    if (snap.busy && !state.task) {
-      $("#console-state").textContent = "en marcha";
-      $("#console-state").className = "pill pill-warn";
+    if (snap.busy && !state.task && state.mode !== "logs") {
+      // Comando lanzado antes de recargar la página (o desde otra pestaña): se
+      // adopta para poder leer su salida en vez de quedarse en "en marcha".
+      if (snap.task) {
+        watchTask(snap.task);
+        return;
+      }
+      setConsolePill("en marcha", "warn");
       $("#btn-cancel").hidden = false;
+    } else if (!snap.busy && state.mode !== "task") {
+      $("#btn-cancel").hidden = true;
     }
     document.querySelectorAll(".btn-accent").forEach((button) => {
       if (button.dataset.blocked === "1") return;
