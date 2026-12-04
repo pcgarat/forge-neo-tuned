@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="es" data-token="__TOKEN__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forge Neo</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand-mark"></span>
+      <span class="brand-name">Forge Neo</span>
+    </div>
+
+    <section class="instrument" id="instrument" aria-label="Estado del sistema"></section>
+
+    <nav class="nav" id="nav" aria-label="Secciones">
+      <button class="nav-item" data-view="status" aria-current="page">
+        <span class="nav-icon" aria-hidden="true">●</span>Estado
+      </button>
+      <button class="nav-item" data-view="launch">
+        <span class="nav-icon" aria-hidden="true">▶</span>Arrancar
+      </button>
+      <button class="nav-item" data-view="install">
+        <span class="nav-icon" aria-hidden="true">↓</span>Instalar
+      </button>
+      <button class="nav-item" data-view="uninstall">
+        <span class="nav-icon" aria-hidden="true">✕</span>Desinstalar
+      </button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <button class="link" id="btn-quit">Cerrar la GUI</button>
+      <p class="faint" id="repo-name"></p>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="content" id="content" role="main"></div>
+
+    <aside class="console-wrap collapsed" id="console-wrap" aria-label="Consola">
+      <div class="console-head">
+        <span class="eyebrow" id="console-title">Consola</span>
+        <span class="spacer"></span>
+        <span class="pill pill-dim" id="console-state">inactiva</span>
+        <button class="btn btn-ghost btn-sm" id="btn-cancel" hidden>Cancelar</button>
+        <button class="btn btn-ghost btn-sm" id="btn-toggle" title="Mostrar u ocultar la consola">Ocultar</button>
+      </div>
+      <pre class="console" id="console" tabindex="0"></pre>
+    </aside>
+  </main>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>

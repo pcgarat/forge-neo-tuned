@@ -70,7 +70,7 @@ TE_FLAGS = $(strip $(if $(filter gpu,$(TE)),--text-enc-device cuda,$(if $(filter
         forge-info forge-check \
         run up up-interactive down restart logs shell ps clean klein krea2 wan chatbot chatbot-warmup test-warmup test-rembg test-choose-profile \
         workspace seed-extensions preflight-gpu preflight-gpu-check \
-        bench-attn bench-attn-sweep bench-attn-flash bench-attn-ck bench-attn-sage bench-attn-sage-triton test-bench \
+        test-gui test-gui-core gui bench-attn bench-attn-sweep bench-attn-flash bench-attn-ck bench-attn-sage bench-attn-sage-triton test-bench \
         bench-edit bench-edit-sweep test-bench-edit krea2-recipe \
         bench-offload bench-offload-sweep bench-offload-sweep-nostream bench-offload-sweep-stream test-bench-offload \
         iib-access krea2-ext krea2-depth-ext reactor-fix install-docker _launch-model
@@ -218,6 +218,19 @@ up-interactive:
 
 test-choose-profile:
 	python3 -m unittest tests.test_choose_profile -v
+
+# Atajo para quien prefiera make a ./start-gui.sh. Ninguno de los dos instala nada.
+gui:
+	./start-gui.sh
+
+# Tests del núcleo de la GUI (sin interfaz ni Docker).
+test-gui-core:
+	python3 -m unittest tests.test_gui_core -v
+
+# Tests del servidor de la GUI: API, validación y defensas.
+# Solo necesitan python3: no hay interfaz gráfica ni paquetes que instalar.
+test-gui:
+	python3 -m unittest tests.test_gui_core tests.test_gui_server -v
 
 build:
 	$(COMPOSE) build
@@ -706,3 +719,18 @@ install-docker:
 	  echo "  o en WSL2: configura systemd o ejecuta dockerd en segundo plano."; \
 	fi
 	@echo "---"; sudo docker --version; sudo docker compose version
+# Sin esto el target deja el estado a medias: `compose` (sin sudo) falla con
+# "permission denied" sobre /var/run/docker.sock hasta que el usuario entre en el grupo.
+# SUDO_USER cubre `sudo make install-docker`; si no, se usa el usuario actual.
+	@target_user="$${SUDO_USER:-$$(id -un)}"; \
+	if id -nG "$$target_user" 2>/dev/null | tr ' ' '\n' | grep -qx docker; then \
+	  echo "El usuario $$target_user ya pertenece al grupo 'docker'."; \
+	else \
+	  echo "Añadiendo $$target_user al grupo 'docker'…"; \
+	  sudo usermod -aG docker "$$target_user" || { \
+	    echo "AVISO: no se pudo añadir $$target_user al grupo 'docker'; usa sudo manualmente." >&2; \
+	    exit 1; \
+	  }; \
+	  echo "  Hecho. Cierra la sesión y vuelve a entrar (o ejecuta: newgrp docker) para que aplique:"; \
+	  echo "  los grupos se fijan al abrir la sesión y este shell aún no lo tiene."; \
+	fi
