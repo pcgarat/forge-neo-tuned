@@ -90,8 +90,8 @@ AXES: tuple[Axis, ...] = (
         options=(
             ("flash", "el de la imagen; estable y bit-exacto"),
             ("ck", "INT8; rinde en secuencias largas, no es bit-exacto"),
-            ("sage", "experimental; exige 'make build-sage' antes"),
-            ("sage-triton", "experimental por Triton; exige 'make build-sage'"),
+            ("sage", "experimental; exige la imagen forge-neo:sage"),
+            ("sage-triton", "experimental por Triton; exige la imagen forge-neo:sage"),
         ),
     ),
     Axis(

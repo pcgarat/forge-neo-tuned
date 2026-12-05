@@ -432,6 +432,24 @@
         el("span", {}, axis.title, el("span", { class: "hint", text: ` · ${axis.help}` })), select));
     });
 
+    const sageNote = el("div");
+    function paintSage() {
+      const attn = values.ATTN ? values.ATTN.value : "";
+      const wants = attn === "sage" || attn === "sage-triton";
+      sageNote.replaceChildren();
+      sageNote.hidden = !wants;
+      if (!wants) return;
+      sageNote.append(snap.image.sage
+        ? el("div", { class: "banner banner-info" },
+          el("h3", { text: "Usará forge-neo:sage" }),
+          el("p", { class: "small", text: "SageAttention ya está horneado. El arranque elige esa imagen solo." }))
+        : el("div", { class: "banner banner-warn" },
+          el("h3", { text: "Falta la imagen :sage" }),
+          el("p", { class: "small", text: "SageAttention se instala en el build, no al arrancar. Constrúyela en Instalar, paso Imagen." })));
+    }
+    if (values.ATTN) values.ATTN.addEventListener("change", paintSage);
+    paintSage();
+
     const saved = (snap.env.values.EXTRA_ARGS || "").trim().split(/\s+/).filter(Boolean);
     const savedSet = new Set(saved);
     const hasSaved = saved.length > 0;
@@ -541,7 +559,8 @@
       el("div", { class: "card stack" },
         el("h2", { class: "section", text: "Ejes del arranque" }),
         el("p", { class: "small", text: "Los mismos valores que aceptan los presets. 'auto' deja que el Makefile decida." }),
-        ...fields),
+        ...fields,
+        sageNote),
       ...flagSections,
       el("div", { class: "card stack" },
         el("h2", { class: "section", text: "Argumentos libres" }),
@@ -791,14 +810,34 @@
       el("div", { class: "card stack" }, el("h2", { class: "section", text: "Imagen base" }),
         el("p", { class: "small", text: "Es la que construye docker compose build: Forge Neo, los parches y builtin-extensions." }),
         verdict),
+      sageCard(snap),
       remoteCard(snap),
       el("div", { class: "card stack" }, el("h2", { class: "section", text: "Otras variantes" }),
-        el("p", { class: "small", text: "CUDA 12 si tu driver no llega a CUDA 13. La slim ocupa menos y pierde ReActor." }),
+        el("p", { class: "small", text: "CUDA 12 si tu driver no llega a CUDA 13. La slim ocupa menos y pierde ReActor. Ninguna de las dos incluye SageAttention." }),
         el("div", { class: "row wrap" },
           actionButton("Variante CUDA 12", () => post("/api/build", { variant: "cuda12" }), "btn-ghost"),
           actionButton("Variante slim", () => post("/api/build", { variant: "slim" }), "btn-ghost"),
           actionButton("Reconstruir sin caché", () => post("/api/build", { variant: "latest", no_cache: true }), "btn-ghost"))),
     ];
+  }
+
+  function sageCard(snap) {
+    const built = Boolean(snap.image && snap.image.sage);
+    return el("div", { class: "card stack" },
+      el("div", { class: "row" },
+        el("h2", { class: "section", text: "SageAttention" }),
+        el("span", { class: "spacer" }),
+        el("span", {
+          class: `pill ${built ? "pill-ok" : "pill-dim"}`,
+          text: built ? "imagen :sage lista" : "opcional",
+        })),
+      el("p", { class: "small", text: "Si lo quieres, hay que decidirlo aquí: el wheel se hornea en el build y no se puede añadir después sin reconstruir. Sale la imagen forge-neo:sage; no sustituye a :latest. El arranque normal sigue con la base, y Sage solo entra si luego eliges atención sage o sage-triton." }),
+      el("p", { class: "small", text: "Es experimental y no es bit-exacto. En imagen, CK INT8 suele ir mejor; Sage tiene sentido sobre todo en secuencias muy largas." }),
+      actionButton(
+        built ? "Reconstruir forge-neo:sage" : "Construir forge-neo:sage",
+        () => post("/api/build", { variant: "sage" }),
+        "btn-ghost",
+      ));
   }
 
   function remoteCard(snap) {
@@ -822,8 +861,13 @@
     }
     return [
       el("div", { class: "card stack" }, el("h2", { class: "section", text: "Arrancar con el perfil automático" }),
-        el("p", { class: "small", text: "Es el mismo arranque que 'make up': usa el EXTRA_ARGS del .env." }),
+        el("p", { class: "small", text: "Es el mismo arranque que 'make up': usa el EXTRA_ARGS del .env y la imagen :latest." }),
         actionButton("Arrancar ahora", () => post("/api/start", { from_env: true }), "btn-accent")),
+      snap.image.sage
+        ? el("div", { class: "banner banner-info" },
+          el("h3", { text: "SageAttention está en forge-neo:sage" }),
+          el("p", { class: "small", text: "Este botón no la usa. Para Sage, en Arrancar elige atención sage o sage-triton." }))
+        : null,
       el("div", { class: "banner banner-info" }, el("h3", { text: "Después del primer arranque" }),
         el("p", { class: "small", text: "La WebUI tarda un par de minutos en cargar los modelos. Si :7860 responde en blanco, espera." })),
     ];
