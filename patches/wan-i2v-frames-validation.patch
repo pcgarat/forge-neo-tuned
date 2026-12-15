@@ -1,0 +1,27 @@
+diff --git a/backend/diffusion_engine/wan.py b/backend/diffusion_engine/wan.py
+--- a/backend/diffusion_engine/wan.py
++++ b/backend/diffusion_engine/wan.py
+@@ -170,14 +170,21 @@
+ 
+         if b == 1:
+             # img2img
++            if self.forge_objects.unet.model.diffusion_model.in_dim != 16:
++                raise ValueError(
++                    "Wan I2V models require Frames > 1 (e.g. 17, 33, 49...) in img2img; "
++                    "Frames=1 (batch_size=1) only works with Wan T2V models."
++                )
+             sample = self.forge_objects.vae.encode(x.movedim(1, -1))
+             sample = self.forge_objects.vae.first_stage_model.process_in(sample)
+-            assert self.forge_objects.unet.model.diffusion_model.in_dim == 16
+             return sample.to(x)
+ 
+         # FirstFrameToVideo
++        if self.forge_objects.unet.model.diffusion_model.in_dim != 36:
++            raise ValueError(
++                "Wan T2V models only generate 1 frame; set Frames=1 or use a Wan I2V model."
++            )
+         self.start_image = x.cpu()
+-        assert self.forge_objects.unet.model.diffusion_model.in_dim == 36
+         latent = torch.zeros([1, 16, ((b - 1) // 4) + 1, h // 8, w // 8], device=self.forge_objects.vae.device)
+         self.image_to_video(b, list(latent.shape))
+         sample = self.forge_objects.vae.first_stage_model.process_in(latent)

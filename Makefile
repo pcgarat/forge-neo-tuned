@@ -278,13 +278,13 @@ forge-check:
 	trap 'rm -rf "$$tmp"' EXIT; \
 	git clone -q --filter=blob:none --no-checkout https://github.com/Haoming02/sd-webui-forge-classic "$$tmp/neo" || exit 1; \
 	cd "$$tmp/neo" && git fetch -q --depth 1 origin "$$ref" && git checkout -q FETCH_HEAD || exit 1; \
-	for p in krea2-features-backend qwen35-vision-attention-fix cmd-flags-numeric-types wan-i2v-no-resize upscaler-swin2sr-bf16 taesd-flux2-pack-after-encode krea2-img2img-reference-native-grid; do \
+	for p in krea2-features-backend qwen35-vision-attention-fix cmd-flags-numeric-types wan-i2v-no-resize wan-i2v-frames-validation torch-compile-gguf-skip upscaler-swin2sr-bf16 taesd-flux2-pack-after-encode krea2-img2img-reference-native-grid; do \
 	  printf '  %-32s ' "$$p"; \
 	  if [ -z "$$fail" ] && git apply "$(CURDIR)/patches/$$p.patch" 2>/dev/null; then echo OK; \
 	  elif [ -n "$$fail" ]; then echo "(sin comprobar)"; else echo FALLA; fail=1; fi; \
 	done; \
 	if [ -z "$$fail" ]; then \
-	  for f in backend/diffusion_engine/krea.py backend/nn/krea.py backend/nn/llm/llama.py backend/text_processing/krea2_engine.py backend/attention.py backend/nn/llm/qwen35.py backend/diffusion_engine/wan.py modules/upscaler_utils.py modules/sd_vae_taesd.py; do python3 -m py_compile "$$f" || exit 1; done; \
+	  for f in backend/diffusion_engine/krea.py backend/nn/krea.py backend/nn/llm/llama.py backend/text_processing/krea2_engine.py backend/attention.py backend/nn/llm/qwen35.py backend/diffusion_engine/wan.py modules/upscaler_utils.py modules/sd_vae_taesd.py extensions-builtin/sd_forge_compile/scripts/compile.py; do python3 -m py_compile "$$f" || exit 1; done; \
 	  echo "  py_compile OK"; \
 	else echo "  Algun parche no aplica: regenera antes de subir FORGE_NEO_REF (ver patches/README.md)"; exit 1; fi
 

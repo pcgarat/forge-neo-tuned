@@ -119,6 +119,13 @@ RUN find /usr/local/lib/python3.13 -type d -name __pycache__ -exec rm -rf {} + 2
     && find /app/webui -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true \
     && find /app/webui -name '*.pyc' -delete 2>/dev/null || true
 
+# Parche en capa propia al final del builder: sumarlo al COPY de arriba invalidaría
+# toda la caché (clonado, pip, wheels de torch) cada vez que se toque.
+COPY patches/wan-i2v-frames-validation.patch patches/torch-compile-gguf-skip.patch /tmp/
+RUN git apply --verbose /tmp/wan-i2v-frames-validation.patch \
+    && git apply --verbose /tmp/torch-compile-gguf-skip.patch \
+    && rm -f /tmp/wan-i2v-frames-validation.patch /tmp/torch-compile-gguf-skip.patch
+
 # -----------------------------------------------------------------------------
 # Stage 2: runtime (CUDA 12.4 runtime)
 # -----------------------------------------------------------------------------

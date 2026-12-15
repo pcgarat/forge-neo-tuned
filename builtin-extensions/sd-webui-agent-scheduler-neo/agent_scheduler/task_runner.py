@@ -39,6 +39,8 @@ from .task_helpers import (
     deserialize_img2img_image_args,
     serialize_script_args,
     deserialize_script_args,
+    serialize_ui_script_args,
+    deserialize_ui_script_args,
     serialize_api_task_args,
     map_ui_task_args_list_to_named_args,
     map_named_args_to_ui_task_args_list,
@@ -54,6 +56,11 @@ class OutOfMemoryError(Exception):
 class FakeRequest:
     def __init__(self, username: str = None):
         self.username = username
+
+
+def format_error(error: Exception) -> str:
+    message = str(error).strip()
+    return f"{type(error).__name__}: {message}" if message else type(error).__name__
 
 
 class ParsedTaskArgs(BaseModel):
@@ -130,7 +137,7 @@ class TaskRunner:
                 "is_img2img": is_img2img,
             }
         )
-        script_params = serialize_script_args(script_args)
+        script_params = serialize_ui_script_args(script_args, is_img2img)
 
         return (params, script_params)
 
@@ -192,8 +199,7 @@ class TaskRunner:
         if is_img2img:
             deserialize_img2img_image_args(named_args)
 
-        # loop through script_args and deserialize images
-        script_args = deserialize_script_args(script_args, self.UiControlNetUnit)
+        script_args = deserialize_ui_script_args(script_args, is_img2img, self.UiControlNetUnit)
 
         return (named_args, script_args)
 
@@ -334,12 +340,31 @@ class TaskRunner:
                 is_img2img = task.type == "img2img"
                 log.info(f"[AgentScheduler] Executing task {task_id}")
 
-                task_args = self.parse_task_args(task)
                 task_meta = {
                     "is_img2img": is_img2img,
-                    "is_ui": task_args.is_ui,
+                    "is_ui": True,
                     "task": task,
                 }
+                try:
+                    task_args = self.parse_task_args(task)
+                    task_meta["is_ui"] = task_args.is_ui
+                except Exception as e:
+                    error_text = format_error(e)
+                    log.error(f"[AgentScheduler] Task {task_id} failed: {error_text}")
+                    log.debug(traceback.format_exc())
+                    self.__run_callbacks("task_started", task_id, **task_meta)
+                    task.status = TaskStatus.FAILED
+                    task.result = error_text
+                    task_manager.update_task(task)
+                    self.__run_callbacks("task_finished", task_id, status=TaskStatus.FAILED, **task_meta)
+                    self.__saved_images_path = []
+                    task = get_next_task()
+                    if not task:
+                        if not self.paused:
+                            time.sleep(1)
+                            self.__on_completed()
+                        break
+                    continue
 
                 self.interrupted = None
                 self.__saved_images_path = []
@@ -355,11 +380,13 @@ class TaskRunner:
                 shared.opts.samples_save = samples_save
 
                 if not res or isinstance(res, Exception):
+                    error_text = None
                     if isinstance(res, OutOfMemoryError):
                         log.error(f"[AgentScheduler] Task {task_id} failed: CUDA OOM. Queue will be paused.")
                         shared.opts.queue_paused = True
                     else:
-                        log.error(f"[AgentScheduler] Task {task_id} failed: {res}")
+                        error_text = format_error(res) if isinstance(res, Exception) else (str(res) if res else None)
+                        log.error(f"[AgentScheduler] Task {task_id} failed: {error_text}")
                         log.debug(traceback.format_exc())
 
                     if getattr(shared.opts, "queue_automatic_requeue_failed_task", False):
@@ -369,7 +396,7 @@ class TaskRunner:
                         task_manager.update_task(task)
                     else:
                         task.status = TaskStatus.FAILED
-                        task.result = str(res) if res else None
+                        task.result = error_text
                         task_manager.update_task(task)
                         self.__run_callbacks("task_finished", task_id, status=TaskStatus.FAILED, **task_meta)
                 else:

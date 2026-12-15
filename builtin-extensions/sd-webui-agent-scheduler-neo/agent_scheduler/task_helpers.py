@@ -21,6 +21,12 @@ from modules.api.models import (
 )
 
 from .helpers import log, get_dict_attribute
+from .script_args_layout import (
+    build_script_slots,
+    dump_ui_script_args,
+    load_ui_script_args,
+    script_key_from_script,
+)
 
 img2img_image_args_by_mode: Dict[int, List[List[str]]] = {
     0: [["init_img"]],
@@ -186,13 +192,91 @@ def deserialize_controlnet_args(args: Dict):
     return new_args
 
 
-def serialize_script_args(script_args: List):
-    # convert UiControlNetUnit to dict to make it serializable
-    for i, a in enumerate(script_args):
-        if type(a).__name__ == "UiControlNetUnit":
-            script_args[i] = serialize_controlnet_args(a)
+def _is_controlnet_unit(value) -> bool:
+    return type(value).__name__.endswith("ControlNetUnit")
 
-    return zlib.compress(pickle.dumps(script_args))
+
+def _prepare_script_args_for_serialization(script_args: List) -> List:
+    prepared = list(script_args)
+    for i, a in enumerate(prepared):
+        if _is_controlnet_unit(a):
+            prepared[i] = serialize_controlnet_args(a)
+    return prepared
+
+
+def serialize_script_args(script_args: List):
+    return zlib.compress(pickle.dumps(_prepare_script_args_for_serialization(script_args)))
+
+
+def _get_script_defaults(script: scripts.Script, count: int) -> List:
+    controls = getattr(script, "controls", None)
+    values = [getattr(c, "value", None) for c in controls] if controls is not None else None
+    if values is None or len(values) != count:
+        api_info = getattr(script, "api_info", None)
+        if api_info is not None:
+            values = [getattr(arg, "value", None) for arg in getattr(api_info, "args", [])]
+    if values is None or len(values) != count:
+        return [None] * count
+    return values
+
+
+def get_ui_script_layout(is_img2img: bool, script_runner=None):
+    if script_runner is None:
+        script_runner = scripts.scripts_img2img if is_img2img else scripts.scripts_txt2img
+
+    alwayson = list(getattr(script_runner, "alwayson_scripts", []))
+    selectable = list(getattr(script_runner, "selectable_scripts", []))
+    slots, selectable_keys = build_script_slots(
+        alwayson + selectable,
+        selectable,
+        script_key_from_script,
+        _get_script_defaults,
+    )
+    inputs = getattr(script_runner, "inputs", None) or []
+    total_inputs = max(len(inputs), max((slot.args_to for slot in slots), default=0), 1)
+    return slots, selectable_keys, total_inputs
+
+
+def serialize_ui_script_args(script_args: List, is_img2img: bool, script_runner=None) -> bytes:
+    slots, selectable_keys, _ = get_ui_script_layout(is_img2img, script_runner)
+    if not slots:
+        return zlib.compress(pickle.dumps(_prepare_script_args_for_serialization(script_args)))
+
+    selected_key = None
+    if script_args:
+        script_id = script_args[0]
+        if isinstance(script_id, int) and 1 <= script_id <= len(selectable_keys):
+            selected_key = selectable_keys[script_id - 1]
+
+    return dump_ui_script_args(
+        script_args,
+        slots,
+        selected_key=selected_key,
+        prepare=_prepare_script_args_for_serialization,
+    )
+
+
+def deserialize_ui_script_args(
+    script_params,
+    is_img2img: bool,
+    UiControlNetUnit=None,
+    script_runner=None,
+) -> List:
+    slots, selectable_keys, total_inputs = get_ui_script_layout(is_img2img, script_runner)
+
+    def postprocess(args):
+        return deserialize_script_args(list(args), UiControlNetUnit)
+
+    args, warnings = load_ui_script_args(
+        script_params,
+        slots,
+        selectable_keys,
+        total_inputs=total_inputs,
+        postprocess=postprocess,
+    )
+    for warning in warnings:
+        log.warning(f"[AgentScheduler] {warning}")
+    return args
 
 
 def deserialize_script_args(script_args: Union[bytes, List], UiControlNetUnit = None):

@@ -1,0 +1,31 @@
+diff --git a/extensions-builtin/sd_forge_compile/scripts/compile.py b/extensions-builtin/sd_forge_compile/scripts/compile.py
+--- a/extensions-builtin/sd_forge_compile/scripts/compile.py
++++ b/extensions-builtin/sd_forge_compile/scripts/compile.py
+@@ -79,11 +79,26 @@
+ 
+         return [preset]
+ 
++    @staticmethod
++    def _is_gguf_model(kmodel: "KModel") -> bool:
++        try:
++            diffusion_model = get_attr(kmodel, "diffusion_model")
++            return any(type(param).__name__ == "ParameterGGUF" for param in diffusion_model.parameters())
++        except Exception:
++            return False
++
+     def process_batch(self, p, preset: str, **kwargs):
++        kmodel: "KModel" = p.sd_model.forge_objects.unet.model
++
++        if self._is_gguf_model(kmodel):
++            if preset != "Disable":
++                logger.warning(f"{preset} is not compatible with GGUF models\nModel is not compiled...")
++            self._remove_compile_wrapper(kmodel)
++            return
++
+         if preset == "Automatic":
+             return
+ 
+-        kmodel: "KModel" = p.sd_model.forge_objects.unet.model
+         prev_config: tuple[str] = getattr(kmodel, _COMPILE_CONFIG_KEY, None)
+ 
+         if preset == "Disable":
