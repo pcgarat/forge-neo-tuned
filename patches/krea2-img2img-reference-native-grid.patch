@@ -1,0 +1,62 @@
+diff --git a/backend/diffusion_engine/krea.py b/backend/diffusion_engine/krea.py
+index 29037ae5..76683342 100644
+--- a/backend/diffusion_engine/krea.py
++++ b/backend/diffusion_engine/krea.py
+@@ -1,3 +1,4 @@
++import math
+ from typing import TYPE_CHECKING
+ 
+ if TYPE_CHECKING:
+@@ -315,35 +316,46 @@ class Krea2(ForgeDiffusionEngine):
+         if not prompt.is_negative_prompt:
+             self._clear_ref_extras()
+             _references = [*self.ref_latents]
++            _keep_size = [False] * len(_references)
+             if self.ini_latent is not None:
++                # img2img input: already on the output grid, keep it there (see encode_vision)
+                 _references.insert(0, self.ini_latent)
++                _keep_size.insert(0, True)
+                 self.ini_latent = None
+ 
+             if opts.krea2_do_reference and bool(_references):
+-                return self.get_learned_conditioning_with_image(prompt, _references)
++                return self.get_learned_conditioning_with_image(prompt, _references, _keep_size)
+             else:
+                 dynamic_args.ref_latents.clear()
+ 
+         return self.text_processing_engine_qwen(prompt)
+ 
+     @torch.inference_mode()
+-    def get_learned_conditioning_with_image(self, prompt: list[str], images: list[torch.Tensor]):
++    def get_learned_conditioning_with_image(self, prompt: list[str], images: list[torch.Tensor], keep_size: list[bool] | None = None):
++        keep_size = list(keep_size) if keep_size is not None else [False] * len(images)
+         images_vl, ref_latents = [], []
+-        for image in images:
+-            v, r = self.encode_vision(image)
++        for image, keep in zip(images, keep_size):
++            v, r = self.encode_vision(image, keep_size=keep)
+             images_vl.append(v)
+             ref_latents.append(r.squeeze(2))
+ 
+         dynamic_args.ref_latents = ref_latents.copy()
++        if any(keep_size):
++            # one flag per ref: the DiT keeps these on their own grid instead of resampling the latent
++            dynamic_args.krea2_ref_fit = keep_size
+         return self.text_processing_engine_qwen(prompt, images=images_vl)
+ 
+     @torch.inference_mode()
+-    def encode_vision(self, image: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
++    def encode_vision(self, image: torch.Tensor, keep_size: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
++        """keep_size: encode the latent at the image's own size. resize_reference rescales to a
++        reference_max_side^2 area (up or down), so an img2img input not at exactly that area ends up
++        resampled twice, the second time in latent space by the DiT, and the edit LoRA copies the
++        unchanged regions from that blurred reference."""
+         samples = image.movedim(-1, 1)  # b, c, h, w
+ 
+         _vision = resize_reference(samples, 1, 768).movedim(1, -1)[:, :, :, :3]
+ 
+-        s = resize_reference(samples)
++        s = samples if keep_size else resize_reference(samples)
+         sample = self.forge_objects.vae.encode(s.movedim(1, -1)[:, :, :, :3])
+         _latent = self.forge_objects.vae.first_stage_model.process_in(sample)
+ 

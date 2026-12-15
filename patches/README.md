@@ -10,6 +10,50 @@
 | `cmd-flags-numeric-types.patch` | Fix `/sdapi/v1/cmd-flags` (HTTP 500 `ResponseValidationError`): `FlagsModel` tipa cada flag como `type(default)` y los numéricos con `default=None` (`--port`, `--reserve-vram`, `--cuda-stream`) quedan como `str | None`; se relajan a `Any` esos campos. Ver `docs/attention-backends_09-10-2026.md`. |
 | `wan-i2v-no-resize.patch` | Quita el `resize_reference(frame)` que 2.33 introdujo en `Wan.image_to_video` (`caaa2cca`). Esa función acota el lado máximo a `opts.reference_max_side` (1024) para referencias de img2img/ImageStitch; aplicada al conditioning de un I2V **amplía** el frame (`mode="area"` == nearest al ampliar) y luego `adaptive_resize` lo baja al latente. Medido: +46 % de detalle fino en el vídeo resultante. Ver "Wan I2V: resize de condición" abajo. |
 | `upscaler-swin2sr-bf16.patch` | Añade `Swin2SR` a la lista de arquitecturas de `modules/upscaler_utils.py::_model()` que se ejecutan con `torch.set_default_dtype(x.dtype)`. Sin eso, con "Prefer to load Upscaler in half precision" activo el modelo se carga en BF16 y todo upscale con Swin2SR falla con `RuntimeError: expected scalar type Float but found BFloat16`. Ver "Upscalers Swin2SR en bf16" abajo. |
+| `taesd-flux2-pack-after-encode.patch` | El encoder TAESD de Flux.2 empaquetaba la imagen RGB a 32 canales antes de la red. La red espera RGB y su salida es el latente de 32 canales; el empaquetado 2x2 a 128 canales va después. Con "VAE for Encoding" en TAESD, Flux.2 Klein y Flux.3 Klein revientan al codificar (`shape '[1, 32, H/2, 2, W/2, 2]' is invalid`). |
+| `krea2-img2img-reference-native-grid.patch` | Con "[Krea2] Enable Reference" en img2img, la imagen de entrada se codifica como referencia **al tamaño de salida** y se marca con `krea2_ref_fit` para que el DiT no la remuestree. Antes `resize_reference` la llevaba a un área de `reference_max_side`² (ampliando o reduciendo) y el DiT la volvía a redimensionar en latente: con los LoRA de edición solo salía nítido lo que cambia y el resto, borroso. Incluye el `import math` que faltaba en `krea.py`. Ver "Krea2 Enable Reference en img2img" abajo. |
+
+---
+
+# Krea2 Enable Reference en img2img
+
+## Síntoma
+
+img2img con `[Krea2] Enable Reference` y un LoRA de edición (`krea2_identity_edit_v2`,
+`krea2_general_edit_v2`): la zona editada sale nítida y **todo lo demás**, borroso o pixelado.
+Solo se libra la salida a 1024×1024 exacto.
+
+## Causa
+
+La imagen de img2img llega a `Krea2.encode_vision` ya al tamaño de salida, y allí pasaba por
+`resize_reference(samples)`. Esa función no es un tope: escala **siempre** a un área de
+`reference_max_side`² (1024² por defecto) y, al ampliar, `mode="area"` equivale a vecino más cercano.
+Después `backend/nn/krea.py` ve que el latente de la referencia no mide lo mismo que el de salida y
+lo vuelve a redimensionar **en latente** (`adaptive_resize(ref, W, H, "area", "center")`).
+
+| Salida | Referencia (píxeles) | Latente ref → salida |
+|---|---|---|
+| 832×832 | 1024×1024 (ampliada) | 128 → 104 |
+| 832×1216 | 848×1232 | 106×154 → 104×152 |
+| 1280×1280 | 1024×1024 (reducida) | 128 → 160 (vecino más cercano) |
+| 1024×1024 | 1024×1024 | sin remuestreo |
+
+Los LoRA de edición copian de la referencia lo que no cambia, así que copian la versión degradada.
+Lo editado se genera de cero y sale bien.
+
+## Arreglo
+
+La referencia que viene de img2img (`ini_latent`) se codifica sin `resize_reference` y se publica en
+`dynamic_args.krea2_ref_fit`, el mismo flag que usa la extensión Identity Edit con "fit source to
+output". El DiT mantiene así su propia rejilla, que es la de salida. Las referencias de ImageStitch
+siguen igual (limitadas por `reference_max_side`). La imagen para Qwen3-VL (tope 768) no cambia.
+
+Coste: la referencia ocupa tantos tokens como la salida. A más de 1 MP eso supone más VRAM que antes,
+igual que con la extensión. Con hires fix por imagen en txt2img la referencia pasa a ir a resolución
+hires.
+
+Apaño sin rebuild: `Maximum Side Length for Reference Images` = 0. Así la escala queda en 1.0, pero
+también quita el límite a ImageStitch, Klein y Qwen.
 
 ---
 

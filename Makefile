@@ -266,7 +266,8 @@ forge-info:
 	  | sed 's#.*refs/tags/##' | grep -E '^[0-9]+(\.[0-9]+)*$$' | sort -V | tail -1
 
 # Comprueba que los parches del repo aplican sobre un ref de Forge Neo (por defecto, el pin
-# del Dockerfile): clona efímero, aplica con --check y compila los ficheros resultantes.
+# del Dockerfile): clona efímero, los aplica en cadena en el orden del Dockerfile (algunos
+# dependen de los anteriores) y compila los ficheros resultantes.
 # Úsalo ANTES de cambiar FORGE_NEO_REF; sin esto, `make build` falla a mitad de la imagen.
 #   make forge-check                       # el pin actual
 #   make forge-check FORGE_NEO_REF=2.33    # un tag o SHA concreto
@@ -277,13 +278,13 @@ forge-check:
 	trap 'rm -rf "$$tmp"' EXIT; \
 	git clone -q --filter=blob:none --no-checkout https://github.com/Haoming02/sd-webui-forge-classic "$$tmp/neo" || exit 1; \
 	cd "$$tmp/neo" && git fetch -q --depth 1 origin "$$ref" && git checkout -q FETCH_HEAD || exit 1; \
-	for p in krea2-features-backend qwen35-vision-attention-fix cmd-flags-numeric-types wan-i2v-no-resize upscaler-swin2sr-bf16; do \
+	for p in krea2-features-backend qwen35-vision-attention-fix cmd-flags-numeric-types wan-i2v-no-resize upscaler-swin2sr-bf16 taesd-flux2-pack-after-encode krea2-img2img-reference-native-grid; do \
 	  printf '  %-32s ' "$$p"; \
-	  if git apply --check "$(CURDIR)/patches/$$p.patch" 2>/dev/null; then echo OK; else echo FALLA; fail=1; fi; \
+	  if [ -z "$$fail" ] && git apply "$(CURDIR)/patches/$$p.patch" 2>/dev/null; then echo OK; \
+	  elif [ -n "$$fail" ]; then echo "(sin comprobar)"; else echo FALLA; fail=1; fi; \
 	done; \
 	if [ -z "$$fail" ]; then \
-	  git apply "$(CURDIR)/patches/krea2-features-backend.patch" "$(CURDIR)/patches/qwen35-vision-attention-fix.patch" "$(CURDIR)/patches/cmd-flags-numeric-types.patch" "$(CURDIR)/patches/wan-i2v-no-resize.patch" "$(CURDIR)/patches/upscaler-swin2sr-bf16.patch"; \
-	  for f in backend/diffusion_engine/krea.py backend/nn/krea.py backend/nn/llm/llama.py backend/text_processing/krea2_engine.py backend/attention.py backend/nn/llm/qwen35.py backend/diffusion_engine/wan.py modules/upscaler_utils.py; do python3 -m py_compile "$$f" || exit 1; done; \
+	  for f in backend/diffusion_engine/krea.py backend/nn/krea.py backend/nn/llm/llama.py backend/text_processing/krea2_engine.py backend/attention.py backend/nn/llm/qwen35.py backend/diffusion_engine/wan.py modules/upscaler_utils.py modules/sd_vae_taesd.py; do python3 -m py_compile "$$f" || exit 1; done; \
 	  echo "  py_compile OK"; \
 	else echo "  Algun parche no aplica: regenera antes de subir FORGE_NEO_REF (ver patches/README.md)"; exit 1; fi
 
